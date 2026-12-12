@@ -68,14 +68,22 @@ pub mod subsystem {
 
 /// Offset of the optional header from the start of the file.
 pub fn optional_header_offset(data: &[u8]) -> Option<usize> {
-    let lfanew = read_u32(data, DOS_E_LFANEW)? as usize;
-    lfanew.checked_add(NT_SIGNATURE_SIZE + FILE_HEADER_SIZE)
+    let file = file_header_offset(data)?;
+    let size = read_u16(data, file.checked_add(FILE_HEADER_SIZE_OF_OPTIONAL_HEADER)?)? as usize;
+    let optional = file.checked_add(FILE_HEADER_SIZE)?;
+    data.get(optional..optional.checked_add(size)?)?;
+    Some(optional)
 }
 
 /// Offset of the file header from the start of the file.
 pub fn file_header_offset(data: &[u8]) -> Option<usize> {
     let lfanew = read_u32(data, DOS_E_LFANEW)? as usize;
-    lfanew.checked_add(NT_SIGNATURE_SIZE)
+    if read_u32(data, lfanew)? != u32::from_le_bytes(*b"PE\0\0") {
+        return None;
+    }
+    let file = lfanew.checked_add(NT_SIGNATURE_SIZE)?;
+    data.get(lfanew..file.checked_add(FILE_HEADER_SIZE)?)?;
+    Some(file)
 }
 
 /// Offset of data directory `index` from the start of the file.
@@ -122,6 +130,7 @@ mod tests {
         let mut buf = vec![0u8; total_len];
         let lfanew: u32 = 0x40;
         buf[DOS_E_LFANEW..DOS_E_LFANEW + 4].copy_from_slice(&lfanew.to_le_bytes());
+        buf[lfanew as usize..lfanew as usize + NT_SIGNATURE_SIZE].copy_from_slice(b"PE\0\0");
         let file = lfanew as usize + NT_SIGNATURE_SIZE;
         buf[file + 16..file + 18].copy_from_slice(&size_of_opt.to_le_bytes());
         let opt = file + FILE_HEADER_SIZE;
@@ -138,6 +147,45 @@ mod tests {
         assert_eq!(
             data_directory_offset(&buf, dir::BOUND_IMPORT),
             Some(opt + OPT_DATA_DIRECTORY + dir::BOUND_IMPORT * DATA_DIRECTORY_SIZE)
+        );
+    }
+
+    fn image_with_directories(lfanew: u32, directories: u32) -> Vec<u8> {
+        let optional = lfanew as usize + NT_SIGNATURE_SIZE + FILE_HEADER_SIZE;
+        let mut data =
+            vec![0; optional + OPT_DATA_DIRECTORY + directories as usize * DATA_DIRECTORY_SIZE];
+        data[DOS_E_LFANEW..DOS_E_LFANEW + 4].copy_from_slice(&lfanew.to_le_bytes());
+        data[lfanew as usize..lfanew as usize + 4].copy_from_slice(b"PE\0\0");
+        let file = lfanew as usize + NT_SIGNATURE_SIZE;
+        let size_of_opt = (OPT_DATA_DIRECTORY + directories as usize * DATA_DIRECTORY_SIZE) as u16;
+        let size_at = file + FILE_HEADER_SIZE_OF_OPTIONAL_HEADER;
+        data[size_at..size_at + 2].copy_from_slice(&size_of_opt.to_le_bytes());
+        let count = optional + OPT_NUMBER_OF_RVA_AND_SIZES;
+        data[count..count + 4].copy_from_slice(&directories.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn header_and_directory_offsets_follow_the_dos_pointer_and_count() {
+        let data = image_with_directories(0x80, 16);
+        assert_eq!(file_header_offset(&data), Some(0x84));
+        assert_eq!(optional_header_offset(&data), Some(0x98));
+        assert_eq!(data_directory_offset(&data, 0), Some(0x98 + OPT_DATA_DIRECTORY));
+        assert_eq!(
+            data_directory_offset(&data, 1),
+            Some(0x98 + OPT_DATA_DIRECTORY + DATA_DIRECTORY_SIZE)
+        );
+        assert_eq!(
+            data_directory_offset(&data, 15),
+            Some(0x98 + OPT_DATA_DIRECTORY + 15 * DATA_DIRECTORY_SIZE)
+        );
+        assert_eq!(data_directory_offset(&data, 16), None);
+
+        assert_eq!(file_header_offset(&[0; DOS_E_LFANEW + 3]), None);
+        assert_eq!(optional_header_offset(&[0; 4]), None);
+        assert_eq!(
+            data_directory_offset(&data[..0x98 + OPT_NUMBER_OF_RVA_AND_SIZES + 2], 0),
+            None
         );
     }
 
@@ -158,5 +206,47 @@ mod tests {
         let buf = minimal_pe_header(size_of_opt, 16, 0xC8);
         assert_eq!(data_directory_offset(&buf, dir::IMPORT), None);
         assert_eq!(data_directory_offset(&buf, dir::BOUND_IMPORT), None);
+    }
+
+    #[test]
+    fn reads_values_only_when_the_whole_field_is_present() {
+        let data = [0x78, 0x56, 0x34, 0x12, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01];
+        assert_eq!(read_u32(&data, 0), Some(0x1234_5678));
+        assert_eq!(read_u32(&data, 8), Some(0x0123_4567));
+        assert_eq!(read_u32(&data, 9), None);
+        assert_eq!(read_u32(&data, usize::MAX), None);
+        assert_eq!(read_u64(&data, 0), Some(0x89ab_cdef_1234_5678));
+        assert_eq!(read_u64(&data, 4), Some(0x0123_4567_89ab_cdef));
+        assert_eq!(read_u64(&data, 5), None);
+        assert_eq!(read_u64(&data, usize::MAX), None);
+    }
+
+    #[test]
+    fn rejects_read_offsets_that_overflow_usize() {
+        assert_eq!(read_u16(&[], usize::MAX), None);
+        assert_eq!(read_u32(&[], usize::MAX), None);
+        assert_eq!(read_u64(&[], usize::MAX), None);
+    }
+
+    #[test]
+    fn rejects_missing_or_truncated_nt_headers() {
+        let mut buf = vec![0u8; DOS_E_LFANEW + 4];
+        buf[DOS_E_LFANEW..DOS_E_LFANEW + 4].copy_from_slice(&0x40u32.to_le_bytes());
+        assert_eq!(file_header_offset(&buf), None);
+        assert_eq!(optional_header_offset(&buf), None);
+
+        let mut buf = vec![0u8; 0x40 + NT_SIGNATURE_SIZE + FILE_HEADER_SIZE];
+        buf[DOS_E_LFANEW..DOS_E_LFANEW + 4].copy_from_slice(&0x40u32.to_le_bytes());
+        buf[0x40..0x44].copy_from_slice(b"NOPE");
+        assert_eq!(file_header_offset(&buf), None);
+        assert_eq!(optional_header_offset(&buf), None);
+    }
+
+    #[test]
+    fn rejects_an_optional_header_truncated_by_the_file_end() {
+        let size_of_opt = (OPT_DATA_DIRECTORY + DATA_DIRECTORY_SIZE) as u16;
+        let opt = 0x40 + NT_SIGNATURE_SIZE + FILE_HEADER_SIZE;
+        let buf = minimal_pe_header(size_of_opt, 1, opt + size_of_opt as usize - 1);
+        assert_eq!(optional_header_offset(&buf), None);
     }
 }

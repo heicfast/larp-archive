@@ -1,6 +1,10 @@
 /target
 **/*.rs.bk
 
+# Python bytecode from the tool test suites (tools/*/test_*.py)
+__pycache__/
+*.pyc
+
 # Prevent accidental commits of game, Windows, driver, or local runtime files
 *.exe
 *.dll

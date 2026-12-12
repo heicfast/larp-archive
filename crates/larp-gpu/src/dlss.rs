@@ -126,6 +126,13 @@ static NOT_USED: OnceLock<String> = OnceLock::new();
 /// and counts the 16-pixel tiles they hold rounding up.
 const GRID: i32 = 16;
 
+/// The most tiles of [`GRID`] pixels a side of the render size has. The
+/// title's tiled lighting lists a tile as `y << 8 | x`, with nothing of `x`
+/// masked (`shaders/replace/b8f3f7979d6bbc50.compute.hlsl`, its stores at
+/// 0x1060): tile 256 of a row is listed as tile 0 of another, so past pixel
+/// 4096 no tile is lit.
+const MAX_TILES: i32 = 256;
+
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
@@ -270,7 +277,8 @@ fn taken() -> u64 {
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    let scale_waits = own_scale_waits(upscaler_of(taken), OWN_SCALE.load(Relaxed), OWN_TAKEN.load(Relaxed));
+    if request != 0 && taken != NOT_TAKEN && (taken != asked_for() || scale_waits) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -298,6 +306,7 @@ pub(crate) fn on() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    OWN_TAKEN.store(OWN_SCALE.load(Relaxed), Relaxed);
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -316,15 +325,132 @@ pub fn answers() -> bool {
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
+/// `height`: the scale taken of it ([`scaled_size`]).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    let asked = f64::from(f32::from_bits(taken() as u32));
+    let scale = lit_scale(width, height, asked);
+    let size = scaled_size(width, height, scale);
+    if scale < asked {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                asked,
+                scale,
+                output = format_args!("{width}x{height}"),
+                render = format_args!("{}x{}", size.0, size.1),
+                "upscaler: the render size is held to 4096 pixels a side, the most the title's tiled lighting reaches \
+                 (said once)"
+            );
+        }
+    }
+    size
+}
+
+/// `scale`, or the largest one that keeps both sides of the render size
+/// within [`MAX_TILES`]: one scale for the two, so the picture keeps its
+/// shape.
+fn lit_scale(width: i32, height: i32, scale: f64) -> f64 {
+    let longest = f64::from(width.max(height).max(1));
+    scale.min(f64::from(MAX_TILES * GRID) / longest)
+}
+
+/// Each side `scale` of the output's, to the nearest line of the title's
+/// grid ([`GRID`]) that is not past the output's.
+fn scaled_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
     (side(width), side(height))
+}
+
+/// The title's render scale as the settings set it, for its own temporal
+/// upscaler (TAA2): the numerator in the high half, the denominator in the
+/// low; 0 while the settings leave it at the title's, which is two thirds
+/// of the output whatever the scale says.
+static OWN_SCALE: AtomicU64 = AtomicU64::new(0);
+/// [`OWN_SCALE`] as the title's last frame reset took it.
+static OWN_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the title's own upscaler, answering, still has its sizes from
+/// another render scale than the settings ask: its frame reset is then
+/// asked for ([`render_frame_begins`]). The title's settings manager asks
+/// for one only when the value in its block changes, and the console
+/// default leaves the block as it was (1/1 to the console default changes
+/// nothing there).
+fn own_scale_waits(upscaler: u32, scale: u64, taken: u64) -> bool {
+    upscaler == OWN && scale != taken
+}
+
+/// Asks for a render size of `numerator / denominator` of the output size
+/// on the title's own upscaler, or (`None`) for the title's own two thirds.
+/// From any thread, taken at the title's next frame reset.
+pub fn ask_own_scale(ratio: Option<(u32, u32)>) {
+    let packed = match ratio {
+        Some((n, d)) if n > 0 && d > 0 && n <= d => u64::from(n) << 32 | u64::from(d),
+        _ => 0,
+    };
+    OWN_SCALE.store(packed, Relaxed);
+}
+
+/// The render size and the size it resolves to for an output of `width` x
+/// `height` on the title's own upscaler, if the settings set its render
+/// scale: each render side the output's times the scale as the title works
+/// it out (`numerator * side / denominator`, rounding down), resolved to
+/// the whole output as FidelityFX's is.
+pub fn own_sizes(width: i32, height: i32) -> Option<((i32, i32), (i32, i32))> {
+    own_sizes_at(OWN_SCALE.load(Relaxed), width, height)
+}
+
+fn own_sizes_at(packed: u64, width: i32, height: i32) -> Option<((i32, i32), (i32, i32))> {
+    if packed == 0 || width <= 0 || height <= 0 {
+        return None;
+    }
+    let (n, d) = (i64::from((packed >> 32) as u32), i64::from(packed as u32));
+    let side = |output: i32| ((n * i64::from(output)) / d).clamp(1, i64::from(output)) as i32;
+    Some(((side(width), side(height)), (width, height)))
+}
+
+#[cfg(test)]
+mod own_scale_tests {
+    use super::{DLSS, OWN, own_scale_waits, own_sizes_at};
+
+    #[test]
+    fn a_scale_change_the_block_does_not_show_still_resets_the_frame() {
+        // 1/1 to the console default: the title's block holds 1/1 both ways.
+        assert!(own_scale_waits(OWN, 0, packed(1, 1)));
+        assert!(own_scale_waits(OWN, packed(1, 1), 0));
+        assert!(!own_scale_waits(OWN, packed(1, 1), packed(1, 1)));
+        // DLSS or FSR answering: the own upscaler's scale is not used.
+        assert!(!own_scale_waits(DLSS, packed(1, 1), 0));
+    }
+
+    fn packed(n: u64, d: u64) -> u64 {
+        n << 32 | d
+    }
+
+    #[test]
+    fn the_titles_own_two_thirds_is_kept_while_nothing_is_set() {
+        assert_eq!(own_sizes_at(0, 2560, 1440), None);
+    }
+
+    #[test]
+    fn one_to_one_renders_the_whole_output() {
+        assert_eq!(own_sizes_at(packed(1, 1), 2560, 1440), Some(((2560, 1440), (2560, 1440))));
+    }
+
+    #[test]
+    fn a_part_is_of_the_output_not_of_two_thirds_of_it() {
+        // 2/3 of 1440p, not 2/3 of the title's 1706x960.
+        assert_eq!(own_sizes_at(packed(2, 3), 2560, 1440), Some(((1706, 960), (2560, 1440))));
+        assert_eq!(own_sizes_at(packed(1, 2), 2560, 1440), Some(((1280, 720), (2560, 1440))));
+        assert_eq!(own_sizes_at(packed(29, 30), 3840, 2160), Some(((3712, 2088), (3840, 2160))));
+    }
+
+    #[test]
+    fn no_output_size_is_left_to_the_title() {
+        assert_eq!(own_sizes_at(packed(1, 1), 0, 1440), None);
+    }
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -1813,7 +1939,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{GRID, History, MAX_TILES, lit_scale, parse_negate_jitter, parse_preset, scaled_size};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1832,6 +1958,44 @@ mod tests {
     fn negate_jitter_word_ignores_case() {
         assert!(parse_negate_jitter(Some("NEGATE")));
         assert!(parse_negate_jitter(Some(" Negate\r")));
+    }
+
+    /// The render size for an output and a scale asked for.
+    fn rendered(width: i32, height: i32, scale: f64) -> (i32, i32) {
+        scaled_size(width, height, lit_scale(width, height, scale))
+    }
+
+    #[test]
+    fn a_render_size_stays_within_the_tiles_the_lighting_lists() {
+        // #6093: native at 5120x1440 was dark right of x = 4096.
+        assert_eq!(rendered(5120, 1440, 1.0), (4096, 1152));
+        assert_eq!(rendered(5120, 2880, 1.0), (4096, 2304));
+        assert_eq!(rendered(7680, 2160, 2.0 / 3.0), (4096, 1152));
+        for (width, height) in [(5120, 1440), (5120, 2160), (5120, 2880), (7680, 2160), (7680, 4320), (2160, 5120)] {
+            for scale in [1.0, 0.95, 0.81, 0.8, 0.77, 0.58, 1.0 / 3.0] {
+                let (w, h) = rendered(width, height, scale);
+                let tile = [(w - 1) / GRID, (h - 1) / GRID];
+                assert!(tile.iter().all(|&t| t < MAX_TILES), "{width}x{height} at {scale}: {w}x{h}");
+                // What the title lists for the last tile reads back as it.
+                let listed = tile[1] << 8 | tile[0];
+                assert_eq!([listed & 0xff, listed >> 8], tile);
+            }
+        }
+    }
+
+    #[test]
+    fn a_render_size_the_lighting_reaches_is_the_one_asked_for() {
+        // The sizes #6093's log has for the modes under native.
+        assert_eq!(rendered(5120, 1440, f64::from(0.77f32)), (3936, 1104));
+        assert_eq!(rendered(5120, 1440, f64::from(2.0f32 / 3.0)), (3408, 960));
+        assert_eq!(rendered(5120, 1440, f64::from(0.58f32)), (2976, 832));
+        assert_eq!(rendered(5120, 1440, 0.5), (2560, 720));
+        for (width, height) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            for scale in [1.0, 0.77, 0.5] {
+                assert_eq!(lit_scale(width, height, scale), scale);
+            }
+        }
+        assert_eq!(rendered(3840, 2160, 1.0), (3840, 2160));
     }
 
     #[test]

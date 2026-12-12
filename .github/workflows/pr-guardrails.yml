@@ -22,24 +22,31 @@ jobs:
           script: |
             const { owner, repo } = context.repo;
             const run = context.payload.workflow_run;
-            let prNumber = run.pull_requests && run.pull_requests[0] ? run.pull_requests[0].number : null;
+            // GitHub can associate one run with PRs in both a fork and its upstream.
+            // A PR number is local to its base repository.
+            const repoId = context.payload.repository?.id;
+            const local = (run.pull_requests || []).filter(p => repoId != null && p.base?.repo?.id === repoId);
+            let prNumber = local.length === 1 ? local[0].number : null;
 
-            if (!prNumber && run.head_sha) {
+            if (local.length === 0 && run.head_sha) {
               const prs = await github.paginate(github.rest.pulls.list, {
                 owner,
                 repo,
                 state: 'open',
                 per_page: 100,
               });
-              const match = prs.find(p => p.head && p.head.sha === run.head_sha);
-              if (match) prNumber = match.number;
+              const matches = prs.filter(p => p.head?.sha === run.head_sha &&
+                (!run.head_repository?.id || p.head.repo?.id === run.head_repository.id) &&
+                (!run.head_branch || p.head.ref === run.head_branch));
+              if (matches.length === 1) prNumber = matches[0].number;
             }
             if (!prNumber) {
-              core.info('No open PR matched workflow_run; exiting cleanly.');
+              core.info('No unique local PR matched workflow_run; exiting cleanly.');
               return;
             }
 
             const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+            if (pr.state !== 'open') return;
             const files = await github.paginate(github.rest.pulls.listFiles, {
               owner,
               repo,
@@ -54,7 +61,9 @@ jobs:
               name.startsWith('shaders/') || name === 'crates/larp-gpu/src/shader_cache.rs';
             const touchesShader = reviewPaths.some(isShaderPath);
             const touchesBlobs = reviewPaths.some(n => n.includes('pipeline/blobs'));
-            const touchesLinux = reviewPaths.some(n => n.startsWith('linux/'));
+            // The Linux/Proton paths: the scripts, the Nix dev shell and the Linux guide.
+            const linuxFiles = ['flake.nix', 'flake.lock', 'devenv.nix', 'devenv.yaml', 'devenv.lock', '.envrc', 'docs/linux.md'];
+            const touchesLinux = reviewPaths.some(n => n.startsWith('linux/') || linuxFiles.includes(n));
             const touchesWorkflow = reviewPaths.some(n => n.startsWith('.github/'));
             const totalLines = (pr.additions || 0) + (pr.deletions || 0);
 
@@ -69,7 +78,7 @@ jobs:
             } else {
               toRemove.push('cache:none');
             }
-            if (touchesLinux || pr.base.ref === 'linux-test') toAdd.push('linux-proton');
+            if (touchesLinux) toAdd.push('linux-proton');
             if (pr.base.ref === 'amd-test') toAdd.push('amd');
             if (totalLines > 800) toAdd.push('size:XL');
 
@@ -87,7 +96,7 @@ jobs:
             }
 
             const notes = [];
-            if (touchesShader) notes.push('- **Cache impact:** changes the shader translator, replacement shaders, or `crates/larp-gpu/src/shader_cache.rs`. Classify as **PARTIAL or FULL** for milestone batching.');
+            if (touchesShader) notes.push('- **Cache impact:** changes the shader translator, replacement shaders, or `crates/larp-gpu/src/shader_cache.rs`. Classify as **PARTIAL or FULL** (see `docs/releases.md`).');
             else if (filesComplete) notes.push('- **Cache impact:** `NONE` (no shader translator, replacement shader, or GPU shader cache files changed).');
             else notes.push('- **Cache impact:** the changed-file list is incomplete. Please classify the cache impact manually.');
             if (touchesBlobs) notes.push('- **Review gate:** modifies `pipeline/blobs*` — requires admin review to preserve PR #376 scoping.');

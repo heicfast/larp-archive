@@ -74,7 +74,9 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
     static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();
     BY_OFFSET
         .get_or_init(|| {
-            if std::env::var("LARP_BYTE_VIEWS").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+            if std::env::var("LARP_BYTE_VIEWS").is_ok_and(|v| {
+                larp_core::switch::match_word(&v, &["0", "off"]).is_some()
+            }) {
                 tracing::info!(
                     "buffer views by byte offset: off (LARP_BYTE_VIEWS=0), every buffer view is made by element"
                 );
@@ -115,6 +117,15 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
         .as_ref()
 }
 
+/// Where a buffer view by element of `count` elements from `first`, each of
+/// `element` bytes, ends, in bytes; the title's numbers, so saturated, never
+/// wrapped (a wrapped end would look like one inside the first 4 GiB).
+fn view_end(first: u64, count: u32, element: u64) -> u64 {
+    first
+        .saturating_add(u64::from(count))
+        .saturating_mul(element)
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
@@ -136,7 +147,7 @@ pub(crate) fn srv(
         // (From iceboerg00/larp-amd 05e41403.)
         // SAFETY: the caller's view is a buffer's.
         let view = unsafe { desc.Anonymous.Buffer };
-        let end = (view.FirstElement + u64::from(view.NumElements)).saturating_mul(element);
+        let end = view_end(view.FirstElement, view.NumElements, element);
         if element > 0 && end > LIMIT && !crate::host::on_wine() {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
@@ -187,5 +198,38 @@ pub(crate) fn srv(
                 "buffer view by byte offset: refused, its slot is left as it was"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod view_end_tests {
+    /// The end of a view by element, saturated where the title's numbers
+    /// would wrap.
+    #[test]
+    fn a_view_end_saturates() {
+        assert_eq!(super::view_end(0, 10, 16), 160);
+        assert_eq!(super::view_end(u64::MAX, 1, 4), u64::MAX);
+        assert_eq!(super::view_end(1 << 62, 1, 8), u64::MAX);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn byte_views_off_words_are_case_insensitive() {
+        for value in ["0", "off", "OFF", "Off", "oFf", " off ", " 0 "] {
+            assert!(
+                larp_core::switch::match_word(value, &["0", "off"]).is_some(),
+                "{value:?} should switch byte-offset views off"
+            );
+        }
+        // Only `0` and `off` switch them off (the documented `0`, as this
+        // reader has always taken it); `false` and `no` leave them on.
+        for value in ["", "1", "on", "true", "false", "FALSE", "no", "NO"] {
+            assert!(
+                larp_core::switch::match_word(value, &["0", "off"]).is_none(),
+                "{value:?} should leave byte-offset views on"
+            );
+        }
     }
 }

@@ -29,8 +29,21 @@
 //! blob's name ([`places`]): blobs written in another order are not read. A
 //! sampler met later gets a place of this run's own, and so do the names of
 //! its pipelines; under Wine it is added to the list and has its place from
-//! the next start on, unless a listed sampler was refused this start (the
-//! order then ends before that one, and nothing is added after it).
+//! the next start on. When the driver refuses one of the order, the order
+//! ends before that one this start: the ones before it keep their places,
+//! it and the ones after it get places of this run's own, and nothing is
+//! added to the list. Under Wine a refused title sampler turns the order off
+//! for the start instead ([`Refused`]).
+//!
+//! On native Windows a [`GENERATION`] is part of the names too ([`tag`]):
+//! blobs with static samplers written there before it (larp 1.2.2 to
+//! 1.2.6-rc.1, whose names had none) are not read, and their pipelines are
+//! compiled again, once, in the same order and places. Only larp's own blob
+//! names change: the serialized root signatures stay byte for byte the same,
+//! so the driver's own shader cache still serves what it holds. Pipelines
+//! without static samplers and other GPUs on native Windows are as before,
+//! and the names under Wine take no generation: their places are new with
+//! the order there, so there is nothing to pass over.
 //!
 //! The layer's own static samplers (`crate::sharpen`, `crate::mvfg`,
 //! `crate::planes`) are made after [`prime`] and never named by place: they
@@ -54,8 +67,10 @@ mod list;
 type Words = [u32; 10];
 
 /// Every static sampler of the title's shaders and of `shaders/replace`.
-/// Append only: an entry's index is its place, which blobs are named by.
-const TITLE: [Words; 25] = [
+/// Append only, NEVER reorder, change or remove an entry: its index is its
+/// place, which blobs on players' disks are named by (see `RELEASED` in the
+/// tests for what a moved place does).
+const TITLE: [Words; 27] = [
     [0x15, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x15, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x0, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
@@ -81,6 +96,8 @@ const TITLE: [Words; 25] = [
     [0x15, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x0, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x15, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x15, 0x2, 0x2, 0x2, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x0, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
 ];
 
 /// How the driver is given a sampler for it to take its place.
@@ -138,73 +155,132 @@ pub(crate) fn prime(device: &ID3D12Device) {
         _roots: Vec::new(),
         _pipelines: Vec::new(),
     };
-    for (at, w) in every_run.iter().enumerate() {
-        let Err(e) = made.make(device, w, method) else {
-            continue;
-        };
-        let why = refused(method, at);
-        tracing::warn!(error = %e, sampler = ?w, "static samplers: {}", why.said());
-        let Some(order) = kept(why, &every_run, at) else {
-            return;
-        };
-        set_order(method, order, every_run, made);
-        return;
+    let keep = match place(method, &every_run, |w| made.make(device, w, method)) {
+        Ok(keep) => {
+            tracing::info!(
+                samplers = every_run.len(),
+                ?method,
+                ms = began.elapsed().as_millis() as u64,
+                "static samplers: made first, in a fixed order"
+            );
+            Some(keep)
+        }
+        Err(refusal) => {
+            let Refusal { at, why, error } = &refusal;
+            match method {
+                Method::RootSignature => tracing::warn!(
+                    error = %error,
+                    sampler = ?every_run[*at],
+                    placed = at,
+                    "static samplers: one was refused, the order ends before it this run; \
+                     pipelines with it or a later one are compiled at every start"
+                ),
+                Method::Pipeline => tracing::warn!(
+                    error = %error,
+                    sampler = ?every_run[*at],
+                    "static samplers: {}",
+                    why.said()
+                ),
+            }
+            refusal.kept(&every_run)
+        }
+    };
+    if let Some(keep) = keep {
+        let _ = ORDER.set(order(method, keep, every_run, made));
     }
-    tracing::info!(
-        samplers = every_run.len(),
-        ?method,
-        ms = began.elapsed().as_millis() as u64,
-        "static samplers: made first, in a fixed order"
-    );
-    set_order(method, whole(method, &every_run), every_run, made);
 }
 
-/// Sets this run's [`Order`]: `keep` of the order `read`, with `made` the
+impl Order {
+    /// [`name_places`] for `stages` by this run's order, with `made` the
+    /// samplers made, by place.
+    fn name(&self, made: &mut Vec<Words>, stages: &[Vec<Words>], run: u128) -> Named {
+        name_places(&tag(self.method), &self.every_run, made, stages, run)
+    }
+}
+
+/// A sampler of the order the driver refused in [`prime`].
+struct Refusal<E> {
+    /// Its index in the order.
+    at: usize,
+    /// What is kept of the order for it.
+    why: Refused,
+    /// What the driver said.
+    error: E,
+}
+
+impl<E> Refusal<E> {
+    /// What [`prime`] keeps of the order `every_run` it was refused in:
+    /// `None` for no order.
+    fn kept(&self, every_run: &[Words]) -> Option<Kept> {
+        kept(self.why, every_run, self.at)
+    }
+}
+
+/// Gives the driver `every_run` in order by `method` through `make` until
+/// it refuses one: the whole order, or the refusal. A refused sampler may
+/// have taken a place, so the ones after it are not made then.
+fn place<E>(
+    method: Method,
+    every_run: &[Words],
+    mut make: impl FnMut(&Words) -> Result<(), E>,
+) -> Result<Kept, Refusal<E>> {
+    for (at, w) in every_run.iter().enumerate() {
+        if let Err(error) = make(w) {
+            return Err(Refusal {
+                at,
+                why: refused(method, at),
+                error,
+            });
+        }
+    }
+    Ok(whole(method, every_run))
+}
+
+/// This run's [`Order`]: `keep` of the order `read`, with `made` the
 /// objects the driver was given its samplers in.
-fn set_order(method: Method, keep: Kept, read: Vec<Words>, mut made: Made) {
+fn order(method: Method, keep: Kept, read: Vec<Words>, mut made: Made) -> Order {
     made.samplers.clone_from(&keep.every_run);
-    let _ = ORDER.set(Order {
+    Order {
         method,
+        identity: identity_of(&keep.every_run),
         every_run: keep.every_run,
         read,
-        identity: keep.identity,
         listing: keep.listing,
         made: Mutex::new(made),
-    });
+    }
 }
 
 /// What [`prime`] keeps of the order when the driver refused one of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Refused {
     /// No order: blobs are named without places. Under Wine, places taken
-    /// in another order only cost compiles, never wrong sampling.
+    /// in another order only cost compiles, never wrong sampling, and with
+    /// a title sampler refused at every start the pipelines with it or a
+    /// later one would otherwise be named for that start alone.
     Unordered,
-    /// The order up to the refused one: the title's places stay every
-    /// run's, and a listed sampler refused at every start costs only its
-    /// own and later listed ones' places.
+    /// The order up to the refused one: those places stay every run's, and
+    /// a sampler refused at every start costs only its own and later ones'
+    /// places. On native Windows a blob is read whatever its places, so
+    /// this is the only order kept there.
     Prefix,
-    /// No place is every run's: the driver's places for the ones made are
-    /// not recorded, and on native Windows a blob is read whatever its
-    /// places, so every name is this run's own.
-    RunOwn,
 }
 
 impl Refused {
-    /// The log line's words for it.
+    /// The log line's words for it under Wine.
     fn said(self) -> &'static str {
         match self {
             Refused::Unordered => "one of the title's was refused, the order is not kept this run",
             Refused::Prefix => "a listed one was refused, the order ends before it this run",
-            Refused::RunOwn => "one was refused, pipelines with any are not kept",
         }
     }
 }
 
 /// What [`prime`] keeps when `method` was refused the order's sampler at
-/// `at`.
+/// `at`. Root signatures are the method on native Windows, pipelines under
+/// Wine ([`method`]), and the choice follows the platform.
 fn refused(method: Method, at: usize) -> Refused {
     match method {
-        Method::RootSignature => Refused::RunOwn,
+        Method::RootSignature => Refused::Prefix,
         Method::Pipeline if at < TITLE.len() => Refused::Unordered,
         Method::Pipeline => Refused::Prefix,
     }
@@ -215,8 +291,6 @@ fn refused(method: Method, at: usize) -> Refused {
 struct Kept {
     /// The samplers in the places every run gives them.
     every_run: Vec<Words>,
-    /// What [`identity`] says.
-    identity: Vec<u8>,
     /// Whether newly met samplers are added to the list: under Wine with
     /// the order whole. After a refusal a sampler added would sit past the
     /// refused one and never get a place.
@@ -227,24 +301,18 @@ struct Kept {
 fn whole(method: Method, every_run: &[Words]) -> Kept {
     Kept {
         every_run: every_run.to_vec(),
-        identity: identity_of(every_run),
         listing: method == Method::Pipeline,
     }
 }
 
-/// What is kept of `every_run` when its sampler at `at` was `refused`:
-/// `None` for no order.
-fn kept(refused: Refused, every_run: &[Words], at: usize) -> Option<Kept> {
-    match refused {
+/// What is kept of `every_run` when its sampler at `at` was refused, `why`:
+/// `None` for no order. The order before it was made before anything else,
+/// so those places are every run's.
+fn kept(why: Refused, every_run: &[Words], at: usize) -> Option<Kept> {
+    match why {
         Refused::Unordered => None,
         Refused::Prefix => Some(Kept {
             every_run: every_run[..at].to_vec(),
-            identity: identity_of(&every_run[..at]),
-            listing: false,
-        }),
-        Refused::RunOwn => Some(Kept {
-            every_run: Vec::new(),
-            identity: b"this run's places".to_vec(),
             listing: false,
         }),
     }
@@ -314,7 +382,7 @@ pub(crate) fn places(device: &ID3D12Device, stages: &[&[StaticSampler]]) -> Plac
     // `made` is the place the driver gives it, and the list has one writer
     // in this process.
     let mut made = order.made.lock().unwrap_or_else(|e| e.into_inner());
-    let named = name_places(&order.every_run, &mut made.samplers, &stages, run());
+    let named = order.name(&mut made.samplers, &stages, run());
     let mut accepted = Vec::new();
     for w in &named.met {
         match made.make(device, w, order.method) {
@@ -361,6 +429,25 @@ fn unlisted(accepted: &[Words], read: &[Words]) -> Vec<Words> {
         .collect()
 }
 
+/// Part of the name of every blob with static samplers on native Windows
+/// NVIDIA ([`tag`]). Bumped when a release must pass over the blobs with static
+/// samplers written before it there, without touching the serialized root
+/// signatures or the driver's own shader cache. The old blobs stay on disk
+/// under names no longer asked for.
+const GENERATION: u32 = 1;
+
+/// The tag before each stage's places ([`name_places`]). On native Windows
+/// it holds the [`GENERATION`], so blobs written before it are passed over
+/// once; under Wine the places are new with the order, so there is nothing
+/// to pass over.
+fn tag(method: Method) -> Vec<u8> {
+    let mut tag = b"sampler places".to_vec();
+    if method == Method::RootSignature {
+        tag.extend(GENERATION.to_le_bytes());
+    }
+    tag
+}
+
 /// What [`name_places`] gives.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Named {
@@ -373,10 +460,11 @@ struct Named {
     met: Vec<Words>,
 }
 
-/// [`places`]' name for `stages`: per stage with samplers a tag, then each
-/// sampler's place in `made` (the samplers made, by place), and `run` after
-/// a place [`every_run`]'s order does not give it.
+/// [`places`]' name for `stages`: per stage with samplers `tag` ([`tag`]),
+/// then each sampler's place in `made` (the samplers made, by place), and
+/// `run` after a place [`every_run`]'s order does not give it.
 fn name_places(
+    tag: &[u8],
     every_run: &[Words],
     made: &mut Vec<Words>,
     stages: &[Vec<Words>],
@@ -384,7 +472,7 @@ fn name_places(
 ) -> Named {
     let mut named = Named::default();
     for stage in stages.iter().filter(|s| !s.is_empty()) {
-        named.bytes.extend(b"sampler places");
+        named.bytes.extend(tag);
         for w in stage {
             let place = made.iter().position(|m| m == w).unwrap_or_else(|| {
                 made.push(*w);
@@ -415,18 +503,23 @@ pub(crate) fn take_run_own() -> bool {
 }
 
 /// What [`places`] puts in this run's names, for the identity of the
-/// pipelines' warm manifest (`super::manifest`): nothing where the order does
-/// not matter, the order's places when [`prime`] made it whole or up to a
-/// refused listed sampler ([`identity_of`]), or this run's own places when
-/// it refused one on native Windows.
+/// pipelines' warm manifest (`super::manifest`): "unordered" where the
+/// order does not matter or is not kept this run, else the order's places
+/// as [`prime`] kept them, whole or up to a refused sampler
+/// ([`identity_of`]).
 pub(crate) fn identity() -> &'static [u8] {
     ORDER.get().map_or(b"unordered", |o| &o.identity)
 }
 
-/// [`identity`] for the order `every_run` made whole: the samplers past
-/// [`TITLE`] are part of it, so a list changed between runs is another one.
+/// [`identity`] for the order `every_run` made: the samplers past [`TITLE`]
+/// are part of it, so a list changed between runs is another one, and so is
+/// how many of [`TITLE`] it holds when it ends inside it. A run that placed
+/// part of the order then never reads the manifest of one that placed more.
 fn identity_of(every_run: &[Words]) -> Vec<u8> {
     let mut identity = b"title places".to_vec();
+    if every_run.len() < TITLE.len() {
+        identity.extend((every_run.len() as u32).to_le_bytes());
+    }
     for w in every_run.get(TITLE.len()..).unwrap_or_default() {
         identity.extend(w.iter().flat_map(|v| v.to_le_bytes()));
     }
@@ -659,6 +752,70 @@ mod tests {
         }
     }
 
+    /// TITLE's places as released: blobs on players' disks are named by
+    /// these places.
+    ///
+    /// Append only, like TITLE: a sampler appended to TITLE is appended here
+    /// too. NEVER reorder, change or remove an entry of this copy or of
+    /// TITLE to make [`the_released_places_are_kept`] pass. If a released
+    /// place moves, every blob already on players' disks is read with its
+    /// samplers in the wrong places: on native Windows NVIDIA the driver
+    /// takes the blob anyway and the pipeline samples through other
+    /// samplers, with no error (blocky shadows, dark skin). Moving a place
+    /// needs a maintainer's decision and a Cache FULL release.
+    const RELEASED: [Words; 27] = [
+        [0x15, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x15, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x0, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x14, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x95, 0x4, 0x4, 0x3, 0x0, 0x1, 0x4, 0x2, 0x0, 0x41400000],
+        [0x15, 0x4, 0x4, 0x3, 0x0, 0x1, 0x1, 0x2, 0x0, 0x41400000],
+        [0x15, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x0, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x95, 0x3, 0x3, 0x3, 0x0, 0x1, 0x4, 0x0, 0x0, 0x41400000],
+        [0x14, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x55, 0x1, 0x1, 0x1, 0x0, 0x4, 0x1, 0x0, 0x0, 0x41400000],
+        [0x0, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x15, 0x3, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x14, 0x1, 0x1, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x55, 0x4, 0x4, 0x4, 0x0, 0x4, 0x1, 0x0, 0x0, 0x41400000],
+        [0x14, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x55, 0x3, 0x3, 0x3, 0x0, 0x4, 0x1, 0x0, 0x0, 0x41400000],
+        [0x55, 0x3, 0x3, 0x3, 0x0, 0x8, 0x1, 0x0, 0x0, 0x41400000],
+        [
+            0x55, 0x1, 0x1, 0x1, 0xbfc00000, 0x2, 0x1, 0x0, 0x0, 0x41400000,
+        ],
+        [0x15, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x2, 0x0, 0x41400000],
+        [
+            0x15, 0x1, 0x1, 0x1, 0xbf000000, 0x1, 0x1, 0x0, 0x0, 0x41400000,
+        ],
+        [0x15, 0x3, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x15, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x0, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x15, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x15, 0x2, 0x2, 0x2, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x0, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    ];
+
+    const _: () = assert!(
+        TITLE.len() == RELEASED.len(),
+        "TITLE and RELEASED differ in length: append a new sampler to both"
+    );
+
+    /// Moving a place would make every blob named by it sample through
+    /// another sampler: only appending keeps them right.
+    #[test]
+    fn the_released_places_are_kept() {
+        assert_eq!(
+            TITLE, RELEASED,
+            "a released static sampler place moved. NEVER reorder, change or remove an entry of \
+             RELEASED or TITLE: append new samplers at the end of both. A moved place \
+             makes every blob on players' disks sample through the wrong samplers on native \
+             Windows NVIDIA, with no error (blocky shadows, dark skin); it needs a maintainer's \
+             decision and a Cache FULL release"
+        );
+    }
+
     #[test]
     fn the_titles_samplers_are_distinct() {
         let distinct: std::collections::HashSet<_> = TITLE.iter().collect();
@@ -672,10 +829,18 @@ mod tests {
 
     const RUN: u128 = 0x1234_5678_9abc_def0_0fed_cba9_8765_4321;
 
-    /// The name bytes of one stage's samplers at `places`, with [`RUN`]
-    /// after those flagged.
+    /// The tag of a stage's places under Wine ([`tag`]).
+    const TAG: &[u8] = b"sampler places";
+
+    /// The name bytes of one stage's samplers at `places` under Wine, with
+    /// [`RUN`] after those flagged.
     fn expected(places: &[(u32, bool)]) -> Vec<u8> {
-        let mut name = b"sampler places".to_vec();
+        tagged(TAG, places)
+    }
+
+    /// [`expected`] with the tag `tag`.
+    fn tagged(tag: &[u8], places: &[(u32, bool)]) -> Vec<u8> {
+        let mut name = tag.to_vec();
         for &(place, own) in places {
             name.extend(place.to_le_bytes());
             if own {
@@ -683,6 +848,132 @@ mod tests {
             }
         }
         name
+    }
+
+    /// Only native Windows names take the [`GENERATION`]; under Wine the
+    /// tag stays the one the names have had since the order.
+    #[test]
+    fn only_native_names_take_the_generation() {
+        assert_eq!(tag(Method::Pipeline), TAG);
+        assert_eq!(
+            tag(Method::RootSignature),
+            [TAG, &GENERATION.to_le_bytes()].concat()
+        );
+    }
+
+    /// On native Windows a blob written by larp 1.2.2 to 1.2.6-rc.1 was
+    /// named by `"sampler places"` and the places alone. With the
+    /// [`GENERATION`] after the tag, the same root signature names another
+    /// blob, so those are never read; a blob with no static samplers keeps
+    /// its name. (The old bytes cannot come back either: under one root
+    /// signature the sampler count is the same, so the new bytes are 4
+    /// longer for every stage with samplers than old ones without a run's
+    /// number, and those with one were never read.)
+    #[test]
+    fn generation_passes_over_earlier_blobs() {
+        let root = b"a serialized root signature".as_slice();
+        let named = |places: Vec<u8>| {
+            super::super::blobs::name("compute", root, &Places::of(places), &[b"code"], "")
+        };
+        let native = every_run(&[]);
+        let native_tag = tag(Method::RootSignature);
+        let name = |stages: &[Vec<Words>]| {
+            name_places(&native_tag, &native, &mut native.clone(), stages, RUN).bytes
+        };
+        for place in [0u32, 1, 7, 24, 25, 26] {
+            let before = [TAG, &place.to_le_bytes()].concat();
+            let now = name(&[vec![TITLE[place as usize]]]);
+            assert_eq!(
+                now,
+                [TAG, &GENERATION.to_le_bytes(), &place.to_le_bytes()].concat()
+            );
+            assert_ne!(now, before);
+            assert_ne!(named(now), named(before));
+        }
+        let two = name(&[vec![TITLE[3], TITLE[5]]]);
+        assert_ne!(
+            two,
+            [TAG, &3u32.to_le_bytes(), &5u32.to_le_bytes()].concat()
+        );
+        assert_eq!(name(&[vec![other(1)]]).len(), 14 + 4 + 4 + 16);
+        assert!(name(&[vec![]]).is_empty());
+        assert_eq!(
+            named(name(&[vec![]])),
+            super::super::blobs::name("compute", root, &Places::none(), &[b"code"], "")
+        );
+    }
+
+    /// The native names, generation and all: per stage with samplers the
+    /// tag with the [`GENERATION`], then each place, with this run's number
+    /// after one not in [`TITLE`]. A blob's name hashes the root signature
+    /// and these bytes as one part, the same as the root signature followed
+    /// by them.
+    #[test]
+    fn native_names_hold_the_generation_per_stage() {
+        let native = every_run(&[]);
+        let native_tag = [TAG, &GENERATION.to_le_bytes()].concat();
+        let mut made = native.clone();
+        let stages = [vec![TITLE[2], other(1)], vec![], vec![TITLE[0]]];
+        let named = name_places(
+            &tag(Method::RootSignature),
+            &native,
+            &mut made,
+            &stages,
+            RUN,
+        );
+        let place = TITLE.len() as u32;
+        assert_eq!(
+            named.bytes,
+            [
+                tagged(&native_tag, &[(2, false), (place, true)]),
+                tagged(&native_tag, &[(0, false)])
+            ]
+            .concat()
+        );
+        assert!(named.run_own);
+        assert_eq!(named.met, [other(1)]);
+        let root = b"a serialized root signature".as_slice();
+        assert_eq!(
+            super::super::blobs::name(
+                "compute",
+                root,
+                &Places::of(named.bytes.clone()),
+                &[b"code"],
+                ""
+            ),
+            super::super::blobs::name(
+                "compute",
+                &[root, &named.bytes].concat(),
+                &Places::none(),
+                &[b"code"],
+                ""
+            )
+        );
+    }
+
+    /// The Wine names, through the tag [`places`] gives them: per stage with
+    /// samplers the tag alone, then each place, with this run's number after
+    /// one not in the order.
+    #[test]
+    fn wine_names_hold_no_generation() {
+        let wine = every_run(&[other(1)]);
+        let stages = [vec![other(1), other(2)], vec![], vec![TITLE[0]]];
+        let named = name_places(
+            &tag(Method::Pipeline),
+            &wine,
+            &mut wine.clone(),
+            &stages,
+            RUN,
+        );
+        let place = TITLE.len() as u32;
+        assert_eq!(
+            named.bytes,
+            [
+                expected(&[(place, false), (place + 1, true)]),
+                expected(&[(0, false)])
+            ]
+            .concat()
+        );
     }
 
     #[test]
@@ -705,8 +996,8 @@ mod tests {
         let wine = every_run(&[other(1), other(2)]);
         for (i, w) in TITLE.iter().enumerate() {
             let stages = [vec![*w]];
-            let without = name_places(&native, &mut native.clone(), &stages, RUN);
-            let with = name_places(&wine, &mut wine.clone(), &stages, RUN);
+            let without = name_places(TAG, &native, &mut native.clone(), &stages, RUN);
+            let with = name_places(TAG, &wine, &mut wine.clone(), &stages, RUN);
             assert_eq!(without, with, "{i}");
             assert_eq!(without.bytes, expected(&[(i as u32, false)]));
             assert!(!without.run_own && without.met.is_empty());
@@ -716,7 +1007,13 @@ mod tests {
     #[test]
     fn a_listed_sampler_has_its_place_from_the_start_of_every_run() {
         let order = every_run(&[other(1), other(2)]);
-        let named = name_places(&order, &mut order.clone(), &[vec![other(2), TITLE[4]]], RUN);
+        let named = name_places(
+            TAG,
+            &order,
+            &mut order.clone(),
+            &[vec![other(2), TITLE[4]]],
+            RUN,
+        );
         assert_eq!(
             named.bytes,
             expected(&[(TITLE.len() as u32 + 1, false), (4, false)])
@@ -729,7 +1026,7 @@ mod tests {
         let order = every_run(&[]);
         let mut made = order.clone();
         let stages = [vec![TITLE[1], other(7)], vec![other(7)]];
-        let named = name_places(&order, &mut made, &stages, RUN);
+        let named = name_places(TAG, &order, &mut made, &stages, RUN);
         let place = TITLE.len() as u32;
         assert_eq!(
             named.bytes,
@@ -743,55 +1040,290 @@ mod tests {
         assert_eq!(named.met, [other(7)], "made once");
         assert_eq!(made.len(), TITLE.len() + 1);
         // Made now: met no more, still this run's own.
-        let again = name_places(&order, &mut made, &[vec![other(7)]], RUN);
+        let again = name_places(TAG, &order, &mut made, &[vec![other(7)]], RUN);
         assert!(again.run_own && again.met.is_empty());
+        assert_eq!(again.bytes, expected(&[(place, true)]));
+        assert_eq!(made.len(), TITLE.len() + 1);
     }
 
-    /// After a refusal on native Windows [`prime`] keeps no order: every
-    /// name is this run's own, even one met at its every-run index.
-    #[test]
-    fn after_a_native_refusal_places_are_this_runs_own() {
-        assert_eq!(refused(Method::RootSignature, 0), Refused::RunOwn);
-        assert_eq!(refused(Method::RootSignature, TITLE.len()), Refused::RunOwn);
-        let named = name_places(&[], &mut Vec::new(), &[vec![TITLE[3], TITLE[1]]], RUN);
-        assert_eq!(named.bytes, expected(&[(0, true), (1, true)]));
-        assert_eq!(named.met, [TITLE[3], TITLE[1]]);
+    /// [`place`] with a driver that refuses the sampler of `read` at
+    /// `refusing` (none past the end): what it keeps, which samplers it gave
+    /// the driver, and the refusal's index.
+    fn placed(
+        method: Method,
+        read: &[Words],
+        refusing: usize,
+    ) -> (Option<Kept>, Vec<Words>, Option<usize>) {
+        let mut asked = Vec::new();
+        let placed = place(method, read, |w| {
+            asked.push(*w);
+            if asked.len() == refusing + 1 {
+                Err("refused")
+            } else {
+                Ok(())
+            }
+        });
+        match placed {
+            Ok(keep) => (Some(keep), asked, None),
+            Err(r) => {
+                assert_eq!((r.why, r.error), (refused(method, r.at), "refused"));
+                (r.kept(read), asked, Some(r.at))
+            }
+        }
     }
 
-    /// Under Wine a refused title sampler drops the order; a refused listed
-    /// one ends it there, and the title's places stay every run's. On
-    /// native Windows no place is every run's after a refusal.
+    /// [`prime`]'s loop gives the driver the order in turn and stops at the
+    /// first refusal: natively it keeps the samplers before it; under Wine
+    /// the order before a refused listed sampler, and no order for a refused
+    /// title sampler. Taken whole, the order is kept whole.
     #[test]
-    fn a_refusal_keeps_the_order_before_a_listed_sampler_only() {
-        let read = every_run(&[other(1), other(2), other(3)]);
-        assert_eq!(refused(Method::Pipeline, 0), Refused::Unordered);
+    fn placing_stops_at_the_first_refusal() {
+        let wine = every_run(&[other(1), other(2)]);
+        for (method, read) in [
+            (Method::RootSignature, TITLE.to_vec()),
+            (Method::Pipeline, wine),
+        ] {
+            for refusing in 0..=read.len() {
+                let (keep, asked, at) = placed(method, &read, refusing);
+                assert_eq!(
+                    asked,
+                    read[..(refusing + 1).min(read.len())],
+                    "{method:?} asked past {refusing}"
+                );
+                assert_eq!(at, (refusing < read.len()).then_some(refusing));
+                let expected = if refusing == read.len() {
+                    Some(whole(method, &read))
+                } else if method == Method::Pipeline && refusing < TITLE.len() {
+                    None
+                } else {
+                    Some(Kept {
+                        every_run: read[..refusing].to_vec(),
+                        listing: false,
+                    })
+                };
+                assert_eq!(keep, expected, "{method:?} refused at {refusing}");
+            }
+        }
+    }
+
+    /// The order a run keeps is what [`places`] names by: the samplers made
+    /// are set to the kept order, whatever they held, and the order read
+    /// stays whole, so a refused sampler is never listed.
+    #[test]
+    fn an_order_holds_what_was_kept() {
+        let read = every_run(&[other(1), other(2)]);
+        let keep = kept(Refused::Prefix, &read, TITLE.len() + 1).expect("an order");
+        let made = Made {
+            samplers: vec![other(9)],
+            _roots: Vec::new(),
+            _pipelines: Vec::new(),
+        };
+        let order = order(Method::Pipeline, keep, read.clone(), made);
+        assert_eq!(order.every_run, read[..TITLE.len() + 1]);
         assert_eq!(
-            refused(Method::Pipeline, TITLE.len() - 1),
-            Refused::Unordered
+            order.made.lock().expect("unpoisoned").samplers,
+            read[..TITLE.len() + 1]
         );
-        assert_eq!(kept(Refused::Unordered, &read, 3), None);
-        let at = TITLE.len() + 1;
-        assert_eq!(refused(Method::Pipeline, at), Refused::Prefix);
-        let prefix = kept(Refused::Prefix, &read, at).expect("an order");
-        assert_eq!(prefix.every_run, [&TITLE[..], &[other(1)]].concat());
-        assert_eq!(prefix.identity, identity_of(&prefix.every_run));
-        assert_ne!(prefix.identity, identity_of(&read));
-        assert!(!prefix.listing, "nothing listed behind a refused one");
-        let named = name_places(
-            &prefix.every_run,
-            &mut prefix.every_run.clone(),
-            &[vec![TITLE[4], other(1), other(2)]],
-            RUN,
+        assert_eq!(order.read, read);
+        assert_eq!(order.identity, identity_of(&read[..TITLE.len() + 1]));
+        assert!(!order.listing);
+        assert_eq!(order.method, Method::Pipeline);
+    }
+
+    /// An order set after a refusal names by what was kept: the refused
+    /// sampler met at its own index is this run's, the ones before it are
+    /// every run's.
+    #[test]
+    fn an_order_names_by_what_was_kept() {
+        let at = TITLE.len() - 2;
+        let (keep, _, _) = placed(Method::RootSignature, &TITLE, at);
+        let made = Made {
+            samplers: Vec::new(),
+            _roots: Vec::new(),
+            _pipelines: Vec::new(),
+        };
+        let order = order(
+            Method::RootSignature,
+            keep.expect("an order"),
+            TITLE.to_vec(),
+            made,
         );
-        let place = TITLE.len() as u32;
+        let mut made = order.made.lock().expect("unpoisoned").samplers.clone();
+        let native_tag = tag(Method::RootSignature);
+        let named = order.name(&mut made, &[vec![TITLE[at]], vec![TITLE[at - 1]]], RUN);
         assert_eq!(
             named.bytes,
-            expected(&[(4, false), (place, false), (place + 1, true)])
+            [
+                tagged(&native_tag, &[(at as u32, true)]),
+                tagged(&native_tag, &[(at as u32 - 1, false)])
+            ]
+            .concat()
         );
-        let run_own = kept(Refused::RunOwn, &read, 3).expect("an order");
-        assert!(run_own.every_run.is_empty());
-        assert_eq!(run_own.identity, b"this run's places");
-        assert!(!run_own.listing);
+        assert!(named.run_own);
+    }
+
+    /// The driver refused the sampler of `read` at `at`, given to it by
+    /// `method`, and an order is kept. The ones before it keep their places,
+    /// so their blobs are shared with every run. It and the ones after it,
+    /// met later in `read`'s order, are made once each and get this run's
+    /// number, even where each is appended at its index in `read`. Nothing
+    /// is listed after a refusal.
+    fn check_refused_at(method: Method, read: &[Words], at: usize) {
+        assert_eq!(refused(method, at), Refused::Prefix);
+        let keep = kept(refused(method, at), read, at).expect("an order");
+        assert_eq!(keep.every_run, read[..at], "refused at {at}");
+        assert!(!keep.listing, "nothing listed behind a refused one");
+        let tag_bytes = tag(method);
+        let mut made = keep.every_run.clone();
+        for (i, w) in read[..at].iter().enumerate() {
+            let named = name_places(&tag_bytes, &keep.every_run, &mut made, &[vec![*w]], RUN);
+            assert_eq!(
+                named.bytes,
+                tagged(&tag_bytes, &[(i as u32, false)]),
+                "placed {i} of {at}"
+            );
+            assert!(!named.run_own && named.met.is_empty(), "placed {i} of {at}");
+        }
+        for (i, w) in read.iter().enumerate().skip(at) {
+            let named = name_places(&tag_bytes, &keep.every_run, &mut made, &[vec![*w]], RUN);
+            assert_eq!(
+                named.bytes,
+                tagged(&tag_bytes, &[(i as u32, true)]),
+                "met {i} after a refusal at {at}"
+            );
+            assert!(named.run_own);
+            assert_eq!(named.met, [*w], "made once");
+            let again = name_places(&tag_bytes, &keep.every_run, &mut made, &[vec![*w]], RUN);
+            assert_eq!(
+                again.bytes, named.bytes,
+                "met {i} again after a refusal at {at}"
+            );
+            assert!(again.met.is_empty());
+        }
+        assert_eq!(made, read);
+    }
+
+    #[test]
+    fn a_native_refusal_of_the_next_to_last_keeps_the_places_before_it() {
+        check_refused_at(Method::RootSignature, &TITLE, TITLE.len() - 2);
+    }
+
+    #[test]
+    fn a_native_refusal_of_the_last_keeps_the_places_before_it() {
+        check_refused_at(Method::RootSignature, &TITLE, TITLE.len() - 1);
+    }
+
+    #[test]
+    fn a_native_refusal_anywhere_keeps_the_places_before_it() {
+        for at in 0..TITLE.len() {
+            check_refused_at(Method::RootSignature, &TITLE, at);
+        }
+    }
+
+    /// Under Wine a refused listed sampler ends the order before it, the
+    /// last one included; a refused title sampler keeps no order.
+    #[test]
+    fn a_wine_refusal_keeps_the_order_before_a_listed_sampler_only() {
+        let read = every_run(&[other(1), other(2)]);
+        for at in TITLE.len()..read.len() {
+            check_refused_at(Method::Pipeline, &read, at);
+        }
+        for at in 0..TITLE.len() {
+            assert_eq!(refused(Method::Pipeline, at), Refused::Unordered, "{at}");
+            assert_eq!(kept(Refused::Unordered, &read, at), None);
+        }
+    }
+
+    /// The refused sampler met later is appended at its own index in the
+    /// order, yet its place there is this run's: the driver may have given
+    /// the refused one a place, so a blob named by it would not be every
+    /// run's.
+    #[test]
+    fn a_refused_sampler_met_at_its_index_is_this_runs() {
+        let at = TITLE.len() - 2;
+        let keep = kept(refused(Method::RootSignature, at), &TITLE, at).expect("an order");
+        let native_tag = tag(Method::RootSignature);
+        let mut made = keep.every_run.clone();
+        let named = name_places(
+            &native_tag,
+            &keep.every_run,
+            &mut made,
+            &[vec![TITLE[at]]],
+            RUN,
+        );
+        assert_eq!(made.len(), at + 1);
+        assert_eq!(named.bytes, tagged(&native_tag, &[(at as u32, true)]));
+        let both = name_places(
+            &native_tag,
+            &keep.every_run,
+            &mut made,
+            &[vec![TITLE[at - 1], TITLE[at]]],
+            RUN,
+        );
+        assert_eq!(
+            both.bytes,
+            tagged(&native_tag, &[(at as u32 - 1, false), (at as u32, true)])
+        );
+    }
+
+    /// Met out of order after a refusal, the later samplers land at places
+    /// that may be another one's index in the order, or past a sampler not
+    /// in it; every one of them is this run's.
+    #[test]
+    fn samplers_met_out_of_order_after_a_refusal_are_this_runs() {
+        let at = TITLE.len() - 2;
+        let keep = kept(Refused::Prefix, &TITLE, at).expect("an order");
+        let native_tag = tag(Method::RootSignature);
+        let mut made = keep.every_run.clone();
+        let met = [other(1), TITLE[at + 1], TITLE[at]];
+        for (i, w) in met.iter().enumerate() {
+            let named = name_places(&native_tag, &keep.every_run, &mut made, &[vec![*w]], RUN);
+            assert_eq!(
+                named.bytes,
+                tagged(&native_tag, &[((at + i) as u32, true)]),
+                "met {i}th"
+            );
+        }
+        assert_eq!(made[at..], met);
+    }
+
+    /// The manifest's identity is the same for every run that kept as much
+    /// of the order, so a driver that refuses the same one at every start
+    /// still keeps a warm manifest; it differs between a whole order and
+    /// each part of it, so neither reads the other's.
+    #[test]
+    fn the_identity_tells_a_whole_order_from_each_part() {
+        let native = TITLE.to_vec();
+        let wine = every_run(&[other(1), other(2)]);
+        for (method, read, from) in [
+            (Method::RootSignature, native, 0),
+            (Method::Pipeline, wine, TITLE.len()),
+        ] {
+            let mut seen = std::collections::HashSet::from([identity_of(&read)]);
+            for at in from..read.len() {
+                let identity = identity_of(
+                    &kept(refused(method, at), &read, at)
+                        .expect("an order")
+                        .every_run,
+                );
+                let mut expected = b"title places".to_vec();
+                if at < TITLE.len() {
+                    expected.extend((at as u32).to_le_bytes());
+                }
+                for w in read.get(TITLE.len()..at).unwrap_or_default() {
+                    expected.extend(w.iter().flat_map(|v| v.to_le_bytes()));
+                }
+                assert_eq!(identity, expected, "every run refused at {at}");
+                assert!(
+                    seen.insert(identity),
+                    "{method:?} refused at {at}: another order's manifest"
+                );
+            }
+        }
+        assert_eq!(
+            identity_of(&whole(Method::RootSignature, &TITLE).every_run),
+            b"title places"
+        );
     }
 
     /// A whole order is kept as it is; only under Wine are new samplers
@@ -801,7 +1333,6 @@ mod tests {
         let read = every_run(&[other(1)]);
         let wine = whole(Method::Pipeline, &read);
         assert_eq!(wine.every_run, read);
-        assert_eq!(wine.identity, identity_of(&read));
         assert!(wine.listing);
         assert!(!whole(Method::RootSignature, &TITLE).listing);
     }
@@ -822,6 +1353,7 @@ mod tests {
     fn stages_without_samplers_add_nothing() {
         let order = every_run(&[]);
         let named = name_places(
+            TAG,
             &order,
             &mut order.clone(),
             &[vec![], vec![TITLE[2]], vec![]],
@@ -829,7 +1361,7 @@ mod tests {
         );
         assert_eq!(named.bytes, expected(&[(2, false)]));
         assert_eq!(
-            name_places(&order, &mut order.clone(), &[vec![], vec![]], RUN),
+            name_places(TAG, &order, &mut order.clone(), &[vec![], vec![]], RUN),
             Named::default()
         );
     }
@@ -840,7 +1372,8 @@ mod tests {
     fn a_blob_name_holds_the_places() {
         let order = every_run(&[]);
         let name = |w: Words| {
-            let places = Places(name_places(&order, &mut order.clone(), &[vec![w]], RUN).bytes);
+            let places =
+                Places(name_places(TAG, &order, &mut order.clone(), &[vec![w]], RUN).bytes);
             super::super::blobs::name("compute", b"root", &places, &[b"dxil"], "")
         };
         assert_ne!(name(TITLE[0]), name(TITLE[1]));
@@ -911,18 +1444,24 @@ mod tests {
         // No pipeline cache folder here: no list, the title's order alone.
         assert_eq!(identity(), b"title places");
         let _ = take_run_own();
+        // Under Wine the tag the names have had since the order, on native
+        // Windows the generation after it.
+        let tag = match ORDER.get().expect("primed").method {
+            Method::Pipeline => TAG.to_vec(),
+            Method::RootSignature => [TAG, &GENERATION.to_le_bytes()].concat(),
+        };
         for (i, w) in TITLE.iter().enumerate() {
             let name = places(device, &[&[sampler(w)]]);
             assert_eq!(
                 name.bytes(),
-                [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat()
+                [tag.as_slice(), &(i as u32).to_le_bytes()].concat()
             );
             assert!(!take_run_own(), "a listed sampler's place is every run's");
         }
         let mut other = TITLE[0];
         other[4] = 0.25f32.to_bits();
         let name = places(device, &[&[sampler(&other)]]);
-        assert_eq!(name.bytes().len(), 14 + 4 + 16);
+        assert_eq!(name.bytes().len(), tag.len() + 4 + 16);
         assert!(take_run_own(), "one not listed has this run's own");
         assert!(!take_run_own(), "taken");
         assert_eq!(name.bytes(), places(device, &[&[sampler(&other)]]).bytes());

@@ -10,6 +10,9 @@ thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
     /// ([`Shader::heap_handle`]), for tests.
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// [`Module::listing`] of the last module finished on this thread, after
+    /// its clean-up, for tests.
+    pub(crate) static LISTING: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -252,6 +255,7 @@ pub(crate) struct Types {
     pub bind: Ty,
     pub cbuf_ret: Ty,
     pub res_ret: Ty,
+    pub res_ret_i32: Ty,
 }
 
 /// What a mesh shader declares beyond its thread-group size.
@@ -406,6 +410,7 @@ impl Shader {
         let bind = m.named_struct("dx.types.ResBind", vec![i32, i32, i32, i8]);
         let cbuf_ret = m.named_struct("dx.types.CBufRet.i32", vec![i32, i32, i32, i32]);
         let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32, f32, f32, f32, i32]);
+        let res_ret_i32 = m.named_struct("dx.types.ResRet.i32", vec![i32, i32, i32, i32, i32]);
         let main_ty = m.func_ty(void, vec![]);
         m.ptr(main_ty);
         let main = m.function("main", main_ty, None, true);
@@ -422,6 +427,7 @@ impl Shader {
                 bind,
                 cbuf_ret,
                 res_ret,
+                res_ret_i32,
             },
             pixel,
             inputs: Vec::new(),
@@ -494,6 +500,47 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        self.op_inner(block, name, attr, ret, opcode, args, true)
+    }
+
+    /// Calls `dx.op.rawBufferLoad.i32` (opcode 139) returning
+    /// `%dx.types.ResRet.i32`. When `proven_in_bounds` is true, the caller has
+    /// statically proved `byte_offset <= 0x7fff_ffc0`, so the Blackwell
+    /// `UMin(0x7fff_ffc0)` clamp is safely omitted.
+    pub fn raw_buffer_load_i32(
+        &mut self,
+        block: usize,
+        handle: V,
+        byte_offset: V,
+        mask: u8,
+        align: u32,
+        proven_in_bounds: bool,
+    ) -> V {
+        let iu = self.m.undef(self.t.i32);
+        let m = self.m.i8(mask);
+        let a = self.m.i32(align);
+        let ret = self.t.res_ret_i32;
+        self.op_inner(
+            block,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            ret,
+            139,
+            &[handle, byte_offset, iu, m, a],
+            !proven_in_bounds,
+        )
+    }
+
+    fn op_inner(
+        &mut self,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+        clamp: bool,
+    ) -> V {
         #[cfg(test)]
         record(|| name.to_owned());
         // A buffer offset or element index stays below 2 GiB of bytes.
@@ -507,13 +554,17 @@ impl Shader {
         // project's pull requests 526 and 542 measured the same on an RTX
         // 5090). Clamped, the access is still past every host buffer, which
         // is bounded as before.
+        // Only raw buffer opcodes (139/140, cap 0x7fff_ffc0) may omit the
+        // clamp when statically proven in bounds; typed ops (68/69, cap
+        // 0x07ff_ffff) and atomics (78/79) always stay clamped.
+        let clamp = clamp || !matches!(opcode, 139 | 140);
         let mut bounded_stack = [V::Const(0); 16];
         let bounded_heap: Vec<V>;
         let args = match opcode {
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
             // the first coordinate.
-            139 | 140 | 68 | 69 | 79 | 78 => {
+            139 | 140 | 68 | 69 | 79 | 78 if clamp => {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
@@ -859,7 +910,11 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with_exits(None).0
+    }
+
+    fn finish_with_exits(mut self, exits: Option<(bool, bool)>) -> (Vec<u8>, usize) {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -882,8 +937,15 @@ impl Shader {
                 }
             }
         }
-        if single_return() {
-            self.m.single_return();
+        #[cfg(test)]
+        LISTING.with(|l| l.replace(self.m.listing()));
+        let pixel = self.program_kind().1 == 0;
+        // Tests can exercise both exit policies without changing process-wide switches.
+        let (defer, single) =
+            exits.unwrap_or_else(|| (pixel && super::defer_pixel_discards(), single_return()));
+        let moved = self.m.join_exits(pixel && defer, single);
+        if moved != 0 {
+            larp_tracy::message!("LARP_DEFER_DISCARDS moved {} discard calls", moved);
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -1182,14 +1244,7 @@ impl Shader {
         let version = self.m.md_node(vec![Some(one), Some(six)]);
         self.m.named_md("dx.version", vec![version]);
         self.m.named_md("dx.valver", vec![version]);
-        // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh.
-        let (name, kind) = match (self.threads, self.pixel) {
-            _ if self.mesh.is_some() => ("ms", 13u32),
-            _ if self.geometry.is_some() => ("gs", 2),
-            (Some(_), _) => ("cs", 5u32),
-            (None, true) => ("ps", 0),
-            (None, false) => ("vs", 1),
-        };
+        let (name, kind) = self.program_kind();
         let name = self.m.md_str(name);
         let sm = self.m.md_node(vec![Some(name), Some(six), Some(six)]);
         self.m.named_md("dx.shaderModel", vec![sm]);
@@ -1202,9 +1257,6 @@ impl Shader {
         }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
-        if kind == 0 && super::defer_pixel_discards() {
-            self.m.unify_pixel_discards();
-        }
         self.m.single_latches();
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
@@ -1281,7 +1333,19 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        (container::build(&parts), moved)
+    }
+
+    /// The program's kind as DXIL names and numbers it: 0 pixel, 1 vertex,
+    /// 2 geometry, 5 compute, 13 mesh.
+    fn program_kind(&self) -> (&'static str, u32) {
+        match (self.threads, self.pixel) {
+            _ if self.mesh.is_some() => ("ms", 13),
+            _ if self.geometry.is_some() => ("gs", 2),
+            (Some(_), _) => ("cs", 5),
+            (None, true) => ("ps", 0),
+            (None, false) => ("vs", 1),
+        }
     }
 
     /// The user-data buffer's annotation carries its size, known only now.
@@ -1339,18 +1403,18 @@ mod tests {
     use super::*;
     use crate::emit::lower::{heap_first_lane_for, with_lane_pairs};
 
-    /// Pure decision table for `LARP_HEAP_FIRST_LANE`: on by default on Windows
-    /// AMD only, off on NVIDIA and under Wine, and explicitly overrideable.
+    /// Pure decision table for `LARP_HEAP_FIRST_LANE`: the rule with the AMD
+    /// Windows defaults off (the table) and on (after it); asked for, as asked.
     #[test]
     fn heap_first_lane_decision_table() {
         let cases = [
             // (is_amd, on_wine, env_override, expected)
-            (true, false, None, true),
+            (true, false, None, false),
             (true, true, None, false),
             (false, false, None, false),
             (false, true, None, false),
-            (true, false, Some(""), true),
-            (true, false, Some("  "), true),
+            (true, false, Some(""), false),
+            (true, false, Some("  "), false),
             (true, false, Some("0"), false),
             (true, false, Some(" 0 "), false),
             (true, true, Some("1"), true),
@@ -1360,10 +1424,37 @@ mod tests {
         ];
         for (is_amd, on_wine, override_val, expected) in cases {
             assert_eq!(
-                heap_first_lane_for(is_amd, on_wine, override_val),
+                heap_first_lane_for(
+                    false,
+                    is_amd,
+                    on_wine,
+                    larp_core::switch::asked_in(
+                        "LARP_HEAP_FIRST_LANE",
+                        override_val.map(std::ffi::OsStr::new)
+                    )
+                ),
                 expected,
                 "is_amd={is_amd} on_wine={on_wine} override={override_val:?}"
             );
+        }
+        // With the AMD Windows defaults on: on for an AMD host outside Wine
+        // only, and still as asked.
+        assert!(heap_first_lane_for(true, true, false, None));
+        assert!(!heap_first_lane_for(true, true, true, None));
+        assert!(!heap_first_lane_for(true, false, false, None));
+        assert!(!heap_first_lane_for(true, true, false, Some(false)));
+        // Read as larp_core reads them: each off word turns an on default
+        // off; an empty or another value keeps it.
+        let on_amd = |v: &str| {
+            let value = Some(std::ffi::OsStr::new(v));
+            let asked = larp_core::switch::asked_in("LARP_HEAP_FIRST_LANE", value);
+            heap_first_lane_for(true, true, false, asked)
+        };
+        for off in ["0", "off", "false", "no", " OFF ", "No\r\n"] {
+            assert!(!on_amd(off), "{off:?}");
+        }
+        for kept in ["", "  ", "2", "maybe"] {
+            assert!(on_amd(kept), "{kept:?}");
         }
     }
 
@@ -1491,6 +1582,38 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn translation_finalization_defers_discard_for_multi_return_pixel_shader() {
+        // emit::translate reaches this finalization path through emit_program.
+        // Build multiple reachable returns because the existing quad_mask_ps
+        // fixture has one Ret and cannot exercise this transform.
+        fn shader() -> Shader {
+            let mut shader = Shader::new(true);
+            let discard = shader.m.new_block();
+            let normal = shader.m.new_block();
+            let condition = shader.m.undef(shader.t.i1);
+            shader
+                .m
+                .terminate(shader.entry, Term::CondBr(condition, discard, normal));
+            let kill = shader.m.bool(true);
+            shader.op(discard, "discard", Attr::NoUnwind, shader.t.void, 82, &[kill]);
+            shader.m.terminate(discard, Term::Ret);
+            shader.m.terminate(normal, Term::Ret);
+            shader
+        }
+
+        for single in [false, true] {
+            let (off, off_moved) = shader().finish_with_exits(Some((false, single)));
+            let (again, _) = shader().finish_with_exits(Some((false, single)));
+            let (on, on_moved) = shader().finish_with_exits(Some((true, single)));
+            assert_eq!(off_moved, 0);
+            assert_eq!(off, again, "disabled output changed, single={single}");
+            assert_eq!(on_moved, 1, "single={single}");
+            assert_ne!(off, on, "discard did not change DXIL, single={single}");
+            eprintln!("single={single}: off={} bytes, on={} bytes", off.len(), on.len());
+        }
     }
 }
 

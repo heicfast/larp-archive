@@ -988,6 +988,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         return E_INVALIDARG;
     }
     larp_tracy::title_thread_name("title: records lists");
+    recording_priority();
     let _zone = larp_tracy::zone!("list: reset");
     crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
@@ -1019,6 +1020,179 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     S_OK
 }
 
+/// The title's recording threads (`LARP_OPT_RECORD_PRIORITY`, opt-in): a
+/// thread that resets one of the title's lists, below
+/// `THREAD_PRIORITY_HIGHEST`, is raised to it for as long as the setting
+/// asks, and put back to the priority it had when it no longer does.
+///
+/// The title runs its fourteen job threads at `HIGHEST` and the threads
+/// that record its lists at `NORMAL`. On the console each has a processor
+/// of its own; on a host with fewer cores than the title keeps busy (an
+/// 8-core Ryzen 7 3700X: the process held ~92% of all 16 hardware threads
+/// in the city) the scheduler lets any ready job thread go first, and the
+/// long recording tasks at the end of a frame wait. Measured there
+/// (RTX 3080), two distinct runs: an A/B/A/B run reading frame time
+/// against draws gave 2.3 ms less a frame (+-0.45), and the later city
+/// `ab`-mode run gave -3.6 ms (+-0.5) on 8 cores and -6.1 ms (+-0.5) on
+/// 6 cores. Different scenes and protocols, same direction: the gain is
+/// in the holes between submissions, with GPU busy unchanged. Only the recording threads are touched: a thread already at
+/// `HIGHEST` or above (the render thread) is left as it is, and nothing is
+/// ever lowered below where it was.
+///
+/// `1` (or `on`) raises them for the run; `ab` switches the setting at
+/// every frame-rate line of the log, which then says which way the frames
+/// above it ran, for an A/B measurement in one run; unset, `0` or anything
+/// else leaves every thread as the title made it.
+///
+/// The `ab` switch is lazy per thread, like the raise itself: a thread
+/// follows at its next list reset, so one that stops recording while
+/// raised stays at `HIGHEST` into the next (`off`) segment until it next
+/// resets a list. The segments are therefore not perfectly clean — a
+/// thread that went quiet mid-segment carries its raised priority over
+/// the boundary — and an `ab` table should be read with that in mind
+/// (the same caveat #3751 documented for its off windows).
+///
+/// Off Windows this is a silent no-op: the setting is never read there
+/// ([`crate::perf_flags::opt_record_priority`] reports 0), so no thread is
+/// raised, named or logged.
+fn recording_priority() {
+    let mode = crate::perf_flags::opt_record_priority();
+    if mode == 0 {
+        return;
+    }
+    let want = record_priority_wanted(mode, RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed));
+    #[cfg(not(windows))]
+    let _ = want;
+    #[cfg(windows)]
+    {
+        use std::cell::Cell;
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY,
+            THREAD_PRIORITY_HIGHEST,
+        };
+        /// Not looked at yet.
+        const UNSEEN: i32 = i32::MIN;
+        /// At `HIGHEST` or above already, or its priority unreadable: left
+        /// as it is for the run.
+        const LEFT: i32 = i32::MAX;
+        thread_local! {
+            /// `UNSEEN`, `LEFT`, or the priority the thread had when it was
+            /// raised.
+            static RAISED_FROM: Cell<i32> = const { Cell::new(UNSEEN) };
+            /// Whether this thread was named in the log yet.
+            static NAMED: Cell<bool> = const { Cell::new(false) };
+        }
+        RAISED_FROM.with(|from| {
+            let was = from.get();
+            if was == LEFT || (!want && was == UNSEEN) {
+                return;
+            }
+            // SAFETY: the pseudo-handle of this thread.
+            unsafe {
+                let thread = GetCurrentThread();
+                if want && was == UNSEEN {
+                    // `THREAD_PRIORITY_ERROR_RETURN` is i32::MAX: left alone.
+                    let now = GetThreadPriority(thread);
+                    let raised = now < THREAD_PRIORITY_HIGHEST.0
+                        && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok();
+                    from.set(if raised { now } else { LEFT });
+                    // Once a thread (eight at most): which threads these
+                    // are, for a trace of the scheduler beside the log.
+                    if !NAMED.with(|n| n.replace(true)) {
+                        tracing::info!(
+                            thread = GetCurrentThreadId(),
+                            priority = now,
+                            "recording threads: a thread that records the title's lists {}",
+                            if raised { "raised to HIGHEST" } else { "left as it is" },
+                        );
+                    }
+                } else if !want && was != UNSEEN && SetThreadPriority(thread, THREAD_PRIORITY(was)).is_ok() {
+                    from.set(UNSEEN);
+                }
+            }
+        });
+    }
+}
+
+/// `LARP_OPT_RECORD_PRIORITY=ab`: whether the recording threads run raised
+/// until the next frame-rate line.
+static RECORD_PRIORITY_PHASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the recording threads are to run raised now ([`recording_priority`]),
+/// for a setting `mode` ([`crate::perf_flags::opt_record_priority`]) at `ab`
+/// phase `phase`. Pure — the caller loads the phase from
+/// `RECORD_PRIORITY_PHASE` — so the tests below pass a phase instead of
+/// mutating shared state and cannot race each other under the parallel
+/// test runner.
+fn record_priority_wanted(mode: u8, phase: bool) -> bool {
+    match mode {
+        0 => false,
+        1 => true,
+        _ => phase,
+    }
+}
+
+#[cfg(test)]
+mod record_priority_tests {
+    use super::record_priority_wanted;
+
+    #[test]
+    fn unset_never_raises() {
+        // The `ab` phase must not leak into a setting that does not ask for it.
+        assert!(!record_priority_wanted(0, false));
+        assert!(!record_priority_wanted(0, true));
+    }
+
+    #[test]
+    fn on_always_raises() {
+        assert!(record_priority_wanted(1, false));
+        assert!(record_priority_wanted(1, true));
+    }
+
+    #[test]
+    fn ab_follows_the_frame_rate_lines() {
+        assert!(!record_priority_wanted(2, false));
+        assert!(record_priority_wanted(2, true));
+    }
+
+    /// Off Windows the setting is inert end to end: the read seams report 0
+    /// without reading it, `record_priority_wanted` is false at both `ab`
+    /// phases, and `record_priority_line()` returns before it can flip
+    /// `RECORD_PRIORITY_PHASE`. With the setting unset the inert and the
+    /// live paths would look alike anyway (mode 0 either way); this pins the
+    /// gate so a later change cannot make the mode nonzero off Windows, or
+    /// let the line flip the phase unconditionally.
+    #[cfg(not(windows))]
+    #[test]
+    fn inert_off_windows() {
+        assert_eq!(crate::perf_flags::opt_record_priority(), 0);
+        assert_eq!(crate::perf_flags::record_priority_if_read(), 0);
+        assert!(!record_priority_wanted(0, false));
+        assert!(!record_priority_wanted(0, true));
+        super::record_priority_line();
+        assert!(
+            super::RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed),
+            "the `ab` phase starts raised; an inert line must leave it"
+        );
+    }
+}
+
+/// At each frame-rate line of the log: with `LARP_OPT_RECORD_PRIORITY=ab`,
+/// says how the recording threads ran over its frames and switches for the
+/// next ones (each thread follows at its next list reset). Off Windows the
+/// mode is always 0, so this never switches and never says anything.
+pub(crate) fn record_priority_line() {
+    if crate::perf_flags::record_priority_if_read() != 2 {
+        return;
+    }
+    let was = RECORD_PRIORITY_PHASE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        "recording threads (LARP_OPT_RECORD_PRIORITY=ab): {} over the frames of the line above, {} from now",
+        if was { "raised" } else { "as the title made them" },
+        if was { "as the title made them" } else { "raised" },
+    );
+}
+
 /// A resource barrier as titles pass it: type, flags, then a resource and
 /// either a subresource and two states (transition) or a second resource
 /// (aliasing). The same layout as the host's.
@@ -1032,62 +1206,111 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
+enum LegacyBarrierHost<T, H> {
+    Null,
+    Owned(This, H),
+    Twin(This, T),
+}
+
+/// Resolves a legacy aliasing (`kind == 1`) or UAV (`kind == 2`) barrier to
+/// host resource pointers and commits list retention (`hold_twin` / `hold_owned`)
+/// only if every non-null resource on the barrier resolves.
+fn resolve_legacy_barrier<T, H>(
+    b: &Barrier,
+    mut resolve: impl FnMut(This, bool) -> Option<LegacyBarrierHost<T, H>>,
+    mut hold_twin: impl FnMut(T),
+    mut hold_owned: impl FnMut(H),
+) -> Option<Barrier> {
+    let mut commit = |resolved: Option<LegacyBarrierHost<T, H>>, fallback: This| -> This {
+        match resolved {
+            None => fallback,
+            Some(LegacyBarrierHost::Null) => std::ptr::null(),
+            Some(LegacyBarrierHost::Owned(ptr, owned)) => {
+                hold_owned(owned);
+                ptr
+            }
+            Some(LegacyBarrierHost::Twin(ptr, twin)) => {
+                hold_twin(twin);
+                ptr
+            }
+        }
+    };
+    match b.kind {
+        1 => {
+            let first = if b.first.is_null() { None } else { Some(resolve(b.first, false)?) };
+            let second = if b.second == 0 { None } else { Some(resolve(b.second as This, false)?) };
+            Some(Barrier {
+                first: commit(first, b.first),
+                second: commit(second, std::ptr::null()) as u64,
+                ..*b
+            })
+        }
+        2 => {
+            let first = if b.first.is_null() { None } else { Some(resolve(b.first, true)?) };
+            Some(Barrier {
+                first: commit(first, b.first),
+                ..*b
+            })
+        }
+        _ => None,
+    }
+}
+
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
 /// recorded here as the texture barrier it stands for
 /// (`crate::barriers::title_transition`).
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
+    if b.kind == 0 {
+        // A split barrier's first half: its second half transitions.
+        const BEGIN_ONLY: u32 = 1;
+        if b.flags & BEGIN_ONLY != 0 {
+            return None;
+        }
+        if crate::resource::host_side(b.first).is_some() {
+            let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
+            crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
+        }
+        return None;
+    }
     // A title texture's host texture is named by enhanced barriers alone
     // (`crate::barriers`): a legacy barrier that names one names no
-    // resource on the host, which is every resource. A texture of the
-    // layer's own (an object at a loaded handle) is named as it is.
-    let host = |r: This| -> Option<This> {
-        let (copy, _) = crate::resource::host_side(r)?;
-        Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
-    };
-    match b.kind {
-        0 => {
-            // A split barrier's first half: its second half transitions.
-            const BEGIN_ONLY: u32 = 1;
-            if b.flags & BEGIN_ONLY != 0 {
-                return None;
-            }
-            if crate::resource::host_side(b.first).is_some() {
-                let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-                crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
-            }
-            None
+    // resource on the host. A texture of the layer's own (an object at a
+    // loaded handle) or a depth texture's colour twin is retained on the
+    // host list until reset so the host resource outlives any title release.
+    let resolve = |r: This, prefer_twin: bool| -> Option<
+        LegacyBarrierHost<
+            std::sync::Arc<crate::resource::Twin>,
+            std::sync::Arc<crate::resource::HostTexture>,
+        >,
+    > {
+        let (copy, twin) = crate::resource::host_side(r)?;
+        if prefer_twin
+            && let Some(twin) = twin
+        {
+            #[cfg(feature = "diagnostics")]
+            let _ = crate::resource::twin_resource(r);
+            return Some(LegacyBarrierHost::Twin(
+                twin.colour.texture.as_raw().cast_const().cast(),
+                twin,
+            ));
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
-                0
-            } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                // A depth texture's unordered access is its colour twin's
-                // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write, one of the layer's own.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
-                }
-            },
-            ..*b
-        }),
-        _ => None,
-    }
+        if copy.rest().is_some() {
+            Some(LegacyBarrierHost::Owned(
+                copy.texture.as_raw().cast_const().cast(),
+                copy,
+            ))
+        } else {
+            Some(LegacyBarrierHost::Null)
+        }
+    };
+    resolve_legacy_barrier(
+        b,
+        resolve,
+        |twin| list.holds_twin(&twin),
+        |copy| list.hold(Box::new(copy)),
+    )
 }
 
 /// An unordered access barrier on every resource: earlier shader writes
@@ -1640,12 +1863,36 @@ fn read_back(
     Ok(())
 }
 
+/// What a copy of flattened `subresource` of a title-managed texture needs
+/// from the barriers, by the subresource's current host layout (`None` where
+/// the lookup found no such subresource).
+enum CopyBracket {
+    /// `subresource` names no subresource of the texture: no copy is
+    /// recorded.
+    Invalid,
+    /// Its layout already holds the copy's read: no layout bracket.
+    Unbracketed,
+    /// Its layout must be taken to COPY_SOURCE (from this one) and back.
+    Around(u32),
+}
+
+fn copy_bracket(layout: Option<u32>) -> CopyBracket {
+    match layout {
+        None => CopyBracket::Invalid,
+        Some(layout) if crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE) => {
+            CopyBracket::Unbracketed
+        }
+        Some(layout) => CopyBracket::Around(layout),
+    }
+}
+
 /// The title's copy of a readback item's level, where it states it
 /// (`gctx_copy_from_texture_memory_q`, `crate::copyback::buffers`
 /// `item_copy`): subresource `subresource` of title texture `resource` into
 /// the item's block `buffer` at `footprint`, recorded in title list `this`
 /// where it stands, as a read back of [`copy_texture_region`]'s.
-/// False if there is no list or host copy.
+/// False if there is no list or host copy, or if `subresource` names no
+/// subresource of the texture.
 pub(crate) fn copy_into_block(
     this: This,
     resource: This,
@@ -1654,8 +1901,28 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
-    let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
+    let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
         return false;
+    };
+    let texture = &copy.texture;
+    // The title's `gctx_copy_from_texture_memory_q` uses `CopyMemoryToMemoryX`
+    // on the console and may not transition the texture into a copy-source
+    // layout first. For title-managed textures (`rest().is_none()`), bracket
+    // with a layout transition to `COPY_SOURCE` (and back) when the texture's
+    // current layout does not allow copy reads, or emit a copy-before barrier
+    // otherwise so prior GPU writes (and DCC on AMD) are visible to
+    // `CopyTextureRegion`. Layer-owned textures (`rest().is_some()`) are
+    // transitioned by `uses` via `own_use`.
+    let bracket = if copy.rest().is_none() {
+        match copy_bracket(list.layout_of_now(&copy, subresource)) {
+            CopyBracket::Invalid => return false,
+            CopyBracket::Unbracketed => None,
+            CopyBracket::Around(l) => {
+                Some(crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE))
+            }
+        }
+    } else {
+        None
     };
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
@@ -1664,6 +1931,11 @@ pub(crate) fn copy_into_block(
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+    if let Some([to_barrier, _]) = bracket {
+        crate::barriers::record_textures(&list.list, &[to_barrier]);
+    } else if copy.rest().is_none() {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
     unsafe {
@@ -1678,6 +1950,11 @@ pub(crate) fn copy_into_block(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+    }
+    if let Some([_, from_barrier]) = bracket {
+        crate::barriers::record_textures(&list.list, &[from_barrier]);
+    } else if copy.rest().is_none() {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     }
     list.keep(buffer);
     true
@@ -1713,11 +1990,8 @@ extern "system" fn resolve(
         )
     {
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
@@ -1728,14 +2002,14 @@ extern "system" fn resolve(
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
-        // SAFETY: an open list and live textures; the region is inside both.
+        // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1) and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+            } else {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
@@ -1743,7 +2017,7 @@ extern "system" fn resolve(
                     right: a.Width.min(b.Width) as i32,
                     bottom: a.Height.min(b.Height) as i32,
                 };
-                list1.ResolveSubresourceRegion(
+                list.list7.ResolveSubresourceRegion(
                     to,
                     dst_sub,
                     0,
@@ -2422,7 +2696,7 @@ extern "system" fn execute_indirect(
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
-    let mut ran = false;
+    let mut outcome = crate::draw::Prepare::Dropped;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -2430,9 +2704,11 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
-            if kind != DISPATCH {
-                s.queried(list, ran);
+            outcome = s.execute_indirect(list, (kind, stride, max), address, counter);
+            // Match direct draws: zero-pixel quad-masked indirect draws are
+            // neither recorded nor dropped, so they do not update occlusion queries.
+            if kind != DISPATCH && outcome != crate::draw::Prepare::MaskedOut {
+                s.queried(list, outcome == crate::draw::Prepare::Ready);
             }
         });
     } else {
@@ -2443,7 +2719,7 @@ extern "system" fn execute_indirect(
             count.is_null() || counter.is_some()
         ));
     }
-    if ran {
+    if outcome != crate::draw::Prepare::Dropped {
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2492,6 +2768,11 @@ pub(crate) struct ValueWait {
 }
 
 impl ValueWait {
+    #[cfg(test)]
+    pub(crate) fn for_test(address: u64, comparison: u32, reference: u64, mask: Option<u32>) -> Self {
+        Self { address, comparison, reference, mask }
+    }
+
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
     /// functions' (1 never .. 8 always, value against reference); one not
@@ -2979,6 +3260,49 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 #[cfg(test)]
 mod wait_tests;
 
+/// A copy of a subresource past the texture's last must not be recorded:
+/// the layout lookup finds none, which is not the no-bracket path.
+#[cfg(test)]
+mod copy_bracket_tests {
+    use super::{CopyBracket, copy_bracket};
+    use crate::barriers::{
+        ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE,
+        LAYOUT_UNORDERED_ACCESS, WHOLE, holds, resolve_subresource_layout,
+    };
+
+    #[test]
+    fn out_of_range_subresource_fails_closed() {
+        // 2 mips * 3 array slices * 2 planes = 12 subresources.
+        let shape = [2, 3, 2];
+        let total = shape[0] * shape[1] * shape[2];
+        let entries = [(WHOLE, LAYOUT_COPY_SOURCE)];
+
+        // The last valid subresource has a layout that holds the copy's read.
+        let last = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, total - 1).unwrap();
+        assert!(matches!(copy_bracket(Some(last)), CopyBracket::Unbracketed));
+
+        // At and past mips * slices * planes there is no such subresource:
+        // the copy must fail closed, not take the no-bracket path.
+        for subresource in [total, total + 1, u32::MAX] {
+            assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, subresource), None);
+            assert!(matches!(copy_bracket(None), CopyBracket::Invalid));
+        }
+    }
+
+    #[test]
+    fn copy_bracket_separates_held_and_unheld_layouts_from_invalid() {
+        assert!(matches!(copy_bracket(None), CopyBracket::Invalid));
+        for layout in [LAYOUT_COPY_SOURCE, LAYOUT_COMMON] {
+            assert!(holds(layout, ACCESS_COPY_SOURCE));
+            assert!(matches!(copy_bracket(Some(layout)), CopyBracket::Unbracketed));
+        }
+        for layout in [LAYOUT_COPY_DEST, LAYOUT_UNORDERED_ACCESS] {
+            assert!(!holds(layout, ACCESS_COPY_SOURCE));
+            assert!(matches!(copy_bracket(Some(layout)), CopyBracket::Around(l) if l == layout));
+        }
+    }
+}
+
 #[cfg(test)]
 mod pix_table_tests {
     use super::*;
@@ -3236,5 +3560,163 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+}
+
+#[cfg(test)]
+mod legacy_barrier_tests {
+    use super::{Barrier, LegacyBarrierHost, This, resolve_legacy_barrier};
+    use std::sync::Arc;
+
+    #[test]
+    fn uav_barrier_on_depth_twin_retains_twin_and_rewrites_pointer() {
+        let twin = Arc::new(10u32);
+        let title_depth = 0x1000usize as This;
+        let host_twin_ptr = 0x2000usize as This;
+        let b = Barrier { kind: 2, flags: 0, first: title_depth, second: 0, last: 0 };
+
+        let mut held_twins: Vec<Arc<u32>> = Vec::new();
+        let mut held_owned: Vec<Arc<u32>> = Vec::new();
+        let out = resolve_legacy_barrier(
+            &b,
+            |r, prefer_twin| {
+                assert_eq!(r, title_depth);
+                assert!(prefer_twin);
+                Some(LegacyBarrierHost::Twin(host_twin_ptr, Arc::clone(&twin)))
+            },
+            |t| held_twins.push(t),
+            |o| held_owned.push(o),
+        )
+        .expect("resolved UAV barrier");
+
+        assert_eq!(out.first, host_twin_ptr);
+        assert_eq!(held_twins.len(), 1);
+        assert!(held_owned.is_empty());
+
+        let weak = Arc::downgrade(&twin);
+        drop(twin);
+        assert!(weak.upgrade().is_some(), "twin must remain alive while list holds it");
+        held_twins.clear();
+        assert!(weak.upgrade().is_none(), "twin must drop once list clears");
+    }
+
+    #[test]
+    fn uav_and_aliasing_barriers_on_owned_textures_retain_owners() {
+        let owned_a = Arc::new(1u32);
+        let owned_b = Arc::new(2u32);
+        let title_a = 0x1000usize as This;
+        let title_b = 0x2000usize as This;
+        let host_a = 0xA000usize as This;
+        let host_b = 0xB000usize as This;
+
+        let alias = Barrier {
+            kind: 1,
+            flags: 0,
+            first: title_a,
+            second: title_b as u64,
+            last: 0,
+        };
+        let mut held_twins: Vec<Arc<u32>> = Vec::new();
+        let mut held_owned: Vec<Arc<u32>> = Vec::new();
+        let out_alias = resolve_legacy_barrier(
+            &alias,
+            |r, prefer_twin| {
+                assert!(!prefer_twin);
+                if r == title_a {
+                    Some(LegacyBarrierHost::Owned(host_a, Arc::clone(&owned_a)))
+                } else {
+                    Some(LegacyBarrierHost::Owned(host_b, Arc::clone(&owned_b)))
+                }
+            },
+            |t| held_twins.push(t),
+            |o| held_owned.push(o),
+        )
+        .expect("resolved aliasing barrier");
+
+        assert_eq!(out_alias.first, host_a);
+        assert_eq!(out_alias.second, host_b as u64);
+        assert!(held_twins.is_empty());
+        assert_eq!(held_owned.len(), 2);
+
+        let uav = Barrier { kind: 2, flags: 0, first: title_a, second: 0, last: 0 };
+        let out_uav = resolve_legacy_barrier(
+            &uav,
+            |r, prefer_twin| {
+                assert_eq!(r, title_a);
+                assert!(prefer_twin);
+                Some(LegacyBarrierHost::Owned(host_a, Arc::clone(&owned_a)))
+            },
+            |t| held_twins.push(t),
+            |o| held_owned.push(o),
+        )
+        .expect("resolved owned UAV barrier");
+
+        assert_eq!(out_uav.first, host_a);
+        assert_eq!(Arc::strong_count(&owned_a), 3);
+        assert_eq!(Arc::strong_count(&owned_b), 2);
+    }
+
+    #[test]
+    fn aliasing_barrier_rejecting_second_resource_retains_nothing() {
+        let owned_a = Arc::new(1u32);
+        let title_a = 0x1000usize as This;
+        let title_b = 0x2000usize as This;
+        let host_a = 0xA000usize as This;
+        let alias = Barrier {
+            kind: 1,
+            flags: 0,
+            first: title_a,
+            second: title_b as u64,
+            last: 0,
+        };
+
+        let mut held_twins: Vec<Arc<u32>> = Vec::new();
+        let mut held_owned: Vec<Arc<u32>> = Vec::new();
+        let out = resolve_legacy_barrier(
+            &alias,
+            |r, _| {
+                if r == title_a {
+                    Some(LegacyBarrierHost::Owned(host_a, Arc::clone(&owned_a)))
+                } else {
+                    None
+                }
+            },
+            |t| held_twins.push(t),
+            |o| held_owned.push(o),
+        );
+
+        assert!(out.is_none());
+        assert!(held_twins.is_empty());
+        assert!(held_owned.is_empty());
+        assert_eq!(Arc::strong_count(&owned_a), 1);
+    }
+
+    #[test]
+    fn null_and_title_managed_barriers_retain_nothing() {
+        let null_uav = Barrier { kind: 2, flags: 0, first: std::ptr::null(), second: 0, last: 0 };
+        let mut held_twins: Vec<Arc<u32>> = Vec::new();
+        let mut held_owned: Vec<Arc<u32>> = Vec::new();
+        let out_null = resolve_legacy_barrier(
+            &null_uav,
+            |_, _| -> Option<LegacyBarrierHost<Arc<u32>, Arc<u32>>> {
+                panic!("null barrier should not resolve")
+            },
+            |t| held_twins.push(t),
+            |o| held_owned.push(o),
+        )
+        .expect("null UAV barrier");
+        assert!(out_null.first.is_null());
+
+        let title_uav = Barrier { kind: 2, flags: 0, first: 0x3000usize as This, second: 0, last: 0 };
+        let out_title = resolve_legacy_barrier(
+            &title_uav,
+            |_, _| Some(LegacyBarrierHost::<Arc<u32>, Arc<u32>>::Null),
+            |t| held_twins.push(t),
+            |o| held_owned.push(o),
+        )
+        .expect("title-managed UAV barrier");
+        assert!(out_title.first.is_null());
+        assert!(held_twins.is_empty());
+        assert!(held_owned.is_empty());
     }
 }

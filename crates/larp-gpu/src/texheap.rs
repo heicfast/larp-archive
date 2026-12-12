@@ -75,9 +75,33 @@ unsafe extern "C" {
     fn larp_d3d12ma_let_go(piece: *mut c_void);
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
+/// The size of a heap of the pools' on a card of 10 GiB or more: textures of
+/// up to this are cut from such heaps (the allocator's own default size for
+/// its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
+/// The size of a heap on a smaller card. A heap goes back only when it is
+/// empty, and the title's streamed textures come and go in pieces of a few
+/// megabytes: on a 6 GB card in a drive, 20 heaps of 64 MB held 506 MB of
+/// textures and 773 MB of free space, with the card past its budget by
+/// 820 MB. Half the size leaves half as much stranded in a heap with one
+/// texture left, and lets a heap empty twice as soon.
+pub(crate) const SMALL_CARD_BLOCK: u64 = 32 << 20;
+/// Cards under this have heaps of [`SMALL_CARD_BLOCK`].
+const SMALL_CARD: u64 = 10 << 30;
+
+/// The heap size for a card of `dedicated` bytes of its own memory (0:
+/// unknown, the default).
+pub(crate) fn block_for(dedicated: u64) -> u64 {
+    if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_BLOCK } else { BLOCK }
+}
+
+/// The heap size chosen at the allocator's making ([`block_for`]).
+static CHOSEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(BLOCK);
+
+/// The heap size of the pools now.
+pub(crate) fn block() -> u64 {
+    CHOSEN.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -98,8 +122,11 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                 (|| -> windows::core::Result<Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+                    let dedicated = adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64);
+                    let block = block_for(dedicated);
+                    CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -108,7 +135,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        block() >> 20
                     );
                     Some(allocator)
                 }
@@ -134,7 +161,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(block());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -178,13 +205,13 @@ pub(crate) fn texture(
 
 /// Whether the title's texture objects that would be committed are placed
 /// in the pools' heaps instead ([`title_piece`]): `LARP_TITLE_TEXTURES_IN_HEAPS`
-/// (opt-in: `1`, `on`, `true` or `yes`), and only under Wine, where
+/// (opt-in, [`larp_core::switch::on`]), and only under Wine, where
 /// vkd3d-proton frees a committed texture's chunk with its last texture
 /// (#1181). On native Windows the switch is ignored: committed, as before.
 pub(crate) fn title_textures_in_heaps() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = title_textures_flag(std::env::var("LARP_TITLE_TEXTURES_IN_HEAPS").ok().as_deref());
+        let asked = larp_core::switch::on("LARP_TITLE_TEXTURES_IN_HEAPS");
         let on = asked && crate::host::on_wine();
         if asked {
             tracing::info!(
@@ -196,11 +223,6 @@ pub(crate) fn title_textures_in_heaps() -> bool {
         }
         on
     })
-}
-
-/// `LARP_TITLE_TEXTURES_IN_HEAPS` read: off unless `1`, `on`, `true` or `yes`.
-fn title_textures_flag(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 /// A piece of a heap of the pools for a title's texture object, which the
@@ -272,7 +294,15 @@ pub(crate) fn title_piece(
     } else {
         crate::poolheap::castable_info(host, &plain_desc(desc), casts)?
     };
-    piece_for(allocator, &host.device, desc, size, alignment, casts.is_empty(), crate::cardmem::may_grow(BLOCK))
+    piece_for(
+        allocator,
+        &host.device,
+        desc,
+        size,
+        alignment,
+        casts.is_empty(),
+        crate::cardmem::may_grow(block()),
+    )
 }
 
 /// The plain description of `d` (no sampler feedback region), for the size queries.
@@ -289,6 +319,13 @@ fn plain_desc(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1) ->
         Layout: d.Layout,
         Flags: d.Flags,
     }
+}
+
+/// Whether a texture of `size` on `alignment` (as the device answered) can
+/// be a piece of a heap of `block` bytes, the pools' heap size this run
+/// ([`block`]); larger ones stay committed.
+fn fits_a_heap(size: u64, alignment: u64, block: u64) -> bool {
+    size != u64::MAX && alignment != 0 && size <= block
 }
 
 /// [`title_piece`] past the switch and the size query: a piece of
@@ -308,7 +345,7 @@ fn piece_for(
         D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Heap,
     };
-    if size == u64::MAX || alignment == 0 || size > BLOCK {
+    if !fits_a_heap(size, alignment, block()) {
         return None;
     }
     let target =
@@ -406,20 +443,27 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Allocator, BLOCK, larp_d3d12ma_blocks, larp_d3d12ma_bytes, larp_d3d12ma_create, piece_for, plain_desc,
-        title_textures_flag,
-    };
+    use super::*;
 
     #[test]
-    fn title_textures_flag_defaults_off_and_respects_on_values() {
-        assert!(!title_textures_flag(None));
-        for on in ["1", "on", "ON", "true", "Yes", " 1 ", "1\r\n"] {
-            assert!(title_textures_flag(Some(on)), "{on:?} should place title textures in heaps");
-        }
-        for off in ["", "0", "off", "OFF", "false", "No", " 0 ", "0\r\n", "2"] {
-            assert!(!title_textures_flag(Some(off)), "{off:?} should leave title textures committed");
-        }
+    fn small_cards_get_smaller_heaps() {
+        assert_eq!(block_for(6 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(8 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(12 << 30), BLOCK);
+        assert_eq!(block_for(0), BLOCK);
+        assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
+    }
+
+    /// A title texture is a piece only where it fits a heap of this run's
+    /// size: on a small card's 32 MB heaps a 48 MB one stays committed.
+    #[test]
+    fn a_title_piece_fits_the_heaps_of_this_card() {
+        let big = 48 << 20;
+        assert!(!fits_a_heap(big, 64 << 10, block_for(8 << 30)));
+        assert!(fits_a_heap(big, 64 << 10, block_for(12 << 30)));
+        assert!(fits_a_heap(SMALL_CARD_BLOCK, 64 << 10, SMALL_CARD_BLOCK));
+        assert!(!fits_a_heap(u64::MAX, 64 << 10, BLOCK));
+        assert!(!fits_a_heap(4096, 0, BLOCK));
     }
 
     /// #1181: the title reads some textures after it releases them. A title

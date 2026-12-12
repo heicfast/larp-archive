@@ -286,7 +286,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::Start(i) => {
-            if super::extra::current(s, i) != to {
+            if !super::extra::selection(s, i).selected(to) {
                 super::extra::set(s, i, to);
             }
         }
@@ -529,6 +529,7 @@ impl ListLayout {
 struct View {
     chinese: bool,
     title: String,
+    playtime: Option<String>,
     tabs: Vec<String>,
     tab: usize,
     lines: Vec<Line>,
@@ -690,14 +691,14 @@ fn view(s: &mut State) -> View {
                 }
                 Item::Start(i) => {
                     let o = &super::extra::STARTS[i];
-                    let at = super::extra::current(s, i);
+                    let at = super::extra::selection(s, i);
                     let fixed = super::extra::fixed(i);
                     let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: values[at].clone(),
-                        control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
+                        value: at.custom.map_or_else(|| values[at.index].clone(), |sens| sens.to_string()),
+                        control: if off_on { Control::Switch(o.values[at.index].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed,
                         pending: false,
@@ -821,21 +822,8 @@ fn view(s: &mut State) -> View {
         }
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
-            let at = super::extra::current(s, i);
-            let mut notes = if matches!(
-                o.key,
-                "display_mode"
-                    | "graphics_preset"
-                    | "ds_trigger_strength"
-                    | "ds_lightbar"
-                    | "haptics_gain"
-                    | "sensitivity"
-                    | "invert_y"
-                    | "wheel_invert"
-            ) || o.key.starts_with("panel_")
-                || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
-                || (o.key == "vehicle_auto_center" && crate::vehicle::auto_center_hook_active())
-            {
+            let at = super::extra::selection(s, i);
+            let mut notes = if super::extra::live_now(o) {
                 Vec::new()
             } else {
                 vec![t("look.console.next").to_owned()]
@@ -846,7 +834,7 @@ fn view(s: &mut State) -> View {
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
                 t(&format!("look.start.{}.about", o.key)).to_owned(),
-                o.values.iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), j == at)).collect(),
+                o.values.iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), at.selected(j))).collect(),
                 notes,
             )
         }
@@ -934,6 +922,7 @@ fn view(s: &mut State) -> View {
     View {
         chinese,
         title: t("look.title").to_owned(),
+        playtime: menu::playtime_line(s),
         tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
         tab,
         lines,
@@ -1009,7 +998,7 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
         "scaling_mode" => {
             let i = match pick {
                 Some(i) => Some(i),
-                None => opt.title.map(|v| v as usize),
+                None => opt.title_in_effect().map(|v| v as usize),
             };
             i.and_then(|i| opt.def.choices.get(i)).and_then(|c| {
                 let (a, b) = c.text.split_once('/')?;
@@ -1282,6 +1271,11 @@ impl Canvas {
         let a = a.min(1.0);
         let i = (y * w + x) as usize * 4;
         let p = &mut px[i..i + 4];
+        if a == 1.0 {
+            // What the mixing below gives at 1, without it.
+            Self::fill(p, (r, g, b), solid);
+            return;
+        }
         p[0] = mix(p[0], b, a);
         p[1] = mix(p[1], g, a);
         p[2] = mix(p[2], r, a);
@@ -1291,14 +1285,38 @@ impl Canvas {
         }
     }
 
+    /// The pixels of `px` (4 bytes each) become `rgb`, and solid with `solid`: what
+    /// [`Canvas::put`] makes of a pixel covered wholly by an opaque colour.
+    fn fill(px: &mut [u8], (r, g, b): Rgb, solid: bool) {
+        for p in px.chunks_exact_mut(4) {
+            p[..3].copy_from_slice(&[b, g, r]);
+            if solid {
+                p[3] = 255;
+            }
+        }
+    }
+
     fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: Rgb, a: f32, solid: bool) {
         let (w, h) = (self.w, self.h);
         let px = self.px();
+        let (left, right) = ((x0.floor() as i32).max(0), (x1.ceil() as i32).min(w));
+        // The columns each row covers wholly (`cx` 1 below).
+        let (inner_left, inner_right) = ((x0.ceil() as i32).max(left), (x1.floor() as i32).min(right));
         for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
             let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
-            for x in (x0.floor() as i32).max(0)..(x1.ceil() as i32).min(w) {
+            let mut x = left;
+            while x < right {
+                if x == inner_left && inner_left < inner_right && a * cy >= 1.0 {
+                    // Wholly covered by an opaque colour: filled at once (#5116; the
+                    // reset question covers the screen so).
+                    let at = (y * w) as usize * 4;
+                    Self::fill(&mut px[at + inner_left as usize * 4..at + inner_right as usize * 4], rgb, solid);
+                    x = inner_right;
+                    continue;
+                }
                 let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
                 Self::put(px, w, h, x, y, rgb, a * cx * cy, solid);
+                x += 1;
             }
         }
     }
@@ -1379,7 +1397,25 @@ impl Canvas {
 
     /// The picture as RGBA: GDI's letters (alpha left at 0) made solid.
     fn finish(mut self) -> Vec<[u8; 4]> {
-        self.px().chunks_exact(4).map(|p| [p[2], p[1], p[0], if p[3] == 0 { 255 } else { p[3] }]).collect()
+        to_rgba(self.px())
+    }
+}
+
+/// BGRA pixels to RGBA, an alpha GDI left at 0 made 255 ([`Canvas::finish`]): a word at a
+/// time, with no branch, so the compiler does several at once (#5116: at 4K this was a fifth
+/// of the painting). Pixels that do not start on a word (never a DIB section's, which start on
+/// a page) take the same conversion from their bytes.
+fn to_rgba(px: &[u8]) -> Vec<[u8; 4]> {
+    fn rgba(bgra: u32) -> [u8; 4] {
+        let rgba = (bgra & 0xFF00_FF00) | (bgra >> 16 & 0xFF) | (bgra & 0xFF) << 16;
+        (rgba | (u32::from(rgba >> 24 == 0) * 0xFF00_0000)).to_le_bytes()
+    }
+    // SAFETY: `align_to` is an unsafe fn; any 4 initialised bytes are a valid `u32`.
+    let (head, words, tail) = unsafe { px.align_to::<u32>() };
+    if head.is_empty() && tail.is_empty() {
+        words.iter().map(|&w| rgba(u32::from_le(w))).collect()
+    } else {
+        px.chunks_exact(4).map(|p| rgba(u32::from_le_bytes([p[0], p[1], p[2], p[3]]))).collect()
     }
 }
 
@@ -1524,6 +1560,56 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
 }
 
 /// The picture of `v` for an output `w` x `h`.
+/// The menu's background into `px` (BGRA, `w` by `h`): the plum gradient, darkest bottom
+/// left, lightest top right, `alpha` solid.
+fn background(px: &mut [u8], w: u32, h: u32, alpha: u8) {
+    let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
+    let row = w as usize * 4;
+    // A row is made of its two ends' colours alone, and those change every few rows at most:
+    // a row with the same ends as the one above is a copy of it (#5116).
+    let mut above = None;
+    for y in 0..h as usize {
+        let t = y as f32 / fh;
+        let ends = (mix_rgb(PLUM_TL, PLUM_BL, t), mix_rgb(PLUM_TR, PLUM_BR, t));
+        if above == Some(ends) {
+            px.copy_within((y - 1) * row..y * row, y * row);
+            continue;
+        }
+        above = Some(ends);
+        let (l, r) = ends;
+        for x in 0..w as usize {
+            let col = mix_rgb(l, r, x as f32 / fw);
+            let i = y * row + x * 4;
+            px[i..i + 4].copy_from_slice(&[col.2, col.1, col.0, alpha]);
+        }
+    }
+}
+
+/// The question whether to reset the tab, over all of the menu: opaque, so nothing of the
+/// menu under it shows.
+fn paint_reset(c: &mut Canvas, v: &View, geo: Geo, w: u32, h: u32) {
+    let help_font = (BODY_FACE, geo.px(25.0), 400);
+    let (foot_mid, foot_px) = (geo.y(1036.0), geo.px(30.0));
+    c.rect(0.0, 0.0, w as f32, h as f32, (0x72, 0x3A, 0x60), 1.0, true);
+    let big = (HEAD_FACE, geo.px(80.0), 400);
+    let mut yy = 448.0;
+    for l in c.wrap(&v.words.reset_title, big, geo.s(900.0)) {
+        c.text(geo.x(480.0), geo.y(yy), &l, big, WHITE);
+        yy += 86.0;
+    }
+    let ly = yy - 86.0 + 53.0;
+    c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), PINK, mix_rgb(PINK, (0x72, 0x3A, 0x60), 0.8));
+    let mut ty = ly + 45.0;
+    for l in c.wrap(&v.words.reset_text, help_font, geo.s(620.0)) {
+        c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
+        ty += 39.0;
+    }
+    let mut right = geo.x(1884.0);
+    right = foot_button(c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
+    right -= geo.s(36.0);
+    foot_button(c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
+}
+
 fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
@@ -1531,21 +1617,13 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let mut c = Canvas::new(w, h, v.chinese)?;
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
-    // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
-    {
-        let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8;
-        let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
-        let px = c.px();
-        for y in 0..h as usize {
-            let t = y as f32 / fh;
-            let (l, r) = (mix_rgb(PLUM_TL, PLUM_BL, t), mix_rgb(PLUM_TR, PLUM_BR, t));
-            for x in 0..w as usize {
-                let col = mix_rgb(l, r, x as f32 / fw);
-                let i = (y * w as usize + x) * 4;
-                px[i..i + 4].copy_from_slice(&[col.2, col.1, col.0, alpha]);
-            }
-        }
+    if v.ask_reset {
+        // It covers the menu wholly: the menu is not painted under it (#5116).
+        paint_reset(&mut c, v, geo, w, h);
+        return Some((w, h, c.finish()));
     }
+    // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
+    background(c.px(), w, h, (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8);
     let line_t = geo.s(1.5).max(1.0);
     let tab_font = (TITLE_FACE, geo.px(27.0), 400);
     let heading_font = (HEAD_FACE, geo.px(35.0), 400);
@@ -1555,6 +1633,11 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
     // The title and the tabs.
     c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
+    if let Some(line) = &v.playtime {
+        let font = (BODY_FACE, geo.px(24.0), 400);
+        let x = geo.x(1884.0) - c.width(line, font);
+        c.text(x, geo.y(45.0), line, font, WHITE);
+    }
     // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
@@ -1765,32 +1848,11 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         c.text(geo.x(33.0), mid, &note, f, PINK);
     }
 
-    // Reset the tab? Over all of it.
-    if v.ask_reset {
-        c.rect(0.0, 0.0, w as f32, h as f32, (0x72, 0x3A, 0x60), 1.0, true);
-        let big = (HEAD_FACE, geo.px(80.0), 400);
-        let mut yy = 448.0;
-        for l in c.wrap(&v.words.reset_title, big, geo.s(900.0)) {
-            c.text(geo.x(480.0), geo.y(yy), &l, big, WHITE);
-            yy += 86.0;
-        }
-        let ly = yy - 86.0 + 53.0;
-        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), PINK, mix_rgb(PINK, (0x72, 0x3A, 0x60), 0.8));
-        let mut ty = ly + 45.0;
-        for l in c.wrap(&v.words.reset_text, help_font, geo.s(620.0)) {
-            c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
-            ty += 39.0;
-        }
-        let mut right = geo.x(1884.0);
-        right = foot_button(&mut c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
-        right -= geo.s(36.0);
-        foot_button(&mut c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
-    }
     Some((w, h, c.finish()))
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -1801,6 +1863,126 @@ mod tests {
         assert_eq!(untested_tab("texture_distance_hd_models"), 2);
         assert_eq!(untested_tab("object_detail_distance"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
+    }
+
+    // The input store initializes once per process. Run the named test again
+    // with its own controls file and known environment defaults.
+    pub(in crate::settings) fn with_controls(ini: &[u8], check: impl FnOnce(&mut State, &std::path::Path)) {
+        const CHILD: &str = "LARP_TEST_F10_CONTROLS_CHILD";
+        let thread = std::thread::current();
+        let test = thread.name().expect("named test");
+        let name = test.rsplit("::").next().unwrap();
+        let scratch = |pid| std::env::temp_dir().join(format!("larp-{name}-{pid}"));
+        if std::env::var_os(CHILD).is_none() {
+            let dir = scratch(std::process::id());
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("controls.ini");
+            std::fs::write(&path, ini).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, std::process::id().to_string())
+                .env("LARP_CONTROLS_INI", &path)
+                .env("LARP_MOUSE_SENS", "0.75")
+                .env("LARP_MOUSE_INVERT_Y", "1")
+                .env("LARP_WHEEL_SCROLL_INVERT", "1")
+                .env("LARP_VEHICLE_AUTO_CENTER", "0")
+                .output().unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        let parent: u32 = std::env::var(CHILD).unwrap().parse().unwrap();
+        let path = scratch(parent).join("controls.ini");
+        assert_eq!(mouse::controls_path(), path);
+        let mut s = State {
+            path: path.with_extension("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(), menu: menu::Menu::default(), manager: None, live: false, applied: false,
+        };
+        check(&mut s, &path);
+    }
+
+    #[test]
+    fn f10_controls_survive_a_key_rebind() {
+        use super::super::extra::{STARTS, selection, start};
+        let untouched = "; Caméra\r\nfocus = F\r\n";
+        let ini = format!("{untouched}profile = custom\r\njump = E\r\nsensitivity = 1.48\r\ninvert_y = off\r\nwheel_invert = off\r\nvehicle_auto_center = on\r\n");
+        let mut bytes = vec![0xff, 0xfe];
+        bytes.extend(ini.encode_utf16().flat_map(u16::to_le_bytes));
+        with_controls(&bytes, |s, path| {
+            let sens = start("sensitivity").unwrap();
+            let before = selection(s, sens);
+            assert_eq!(before.custom, Some(1.48));
+            assert_eq!(STARTS[sens].values[before.index].0, "1.5");
+            assert!(!before.selected(before.index));
+            set_to(s, Item::Start(sens), before.index);
+            assert_eq!(mouse::look_sensitivity(), 1.5);
+            assert!(selection(s, sens).selected(before.index));
+            let one = STARTS[sens].values.iter().position(|&(v, _)| v == "1").unwrap();
+            set_to(s, Item::Start(sens), one);
+            assert_eq!(mouse::look_sensitivity(), 1.0);
+            assert!(selection(s, sens).selected(one));
+            // The first F10 save converts the UTF-16 fixture to UTF-8.
+            assert!(std::fs::read_to_string(path).unwrap().starts_with(untouched));
+            for key in ["invert_y", "wheel_invert", "vehicle_auto_center"] {
+                assert!(selection(s, start(key).unwrap()).selected(0), "{key} from controls.ini");
+            }
+            for (key, value) in [("sensitivity", "2"), ("invert_y", "1"), ("wheel_invert", "1"), ("vehicle_auto_center", "auto")] {
+                let i = start(key).unwrap();
+                let choice = STARTS[i].values.iter().position(|&(v, _)| v == value).unwrap();
+                set_to(s, Item::Start(i), choice);
+                assert!(selection(s, i).selected(choice), "{key}");
+            }
+            mouse::rebind_control("jump", b'Q').unwrap();
+            let after = std::fs::read_to_string(path).unwrap();
+            assert!(after.starts_with(untouched));
+            for line in ["jump = Q", "sensitivity = 2.00", "invert_y = 1", "wheel_invert = 1", "vehicle_auto_center = auto"] {
+                assert!(after.lines().any(|l| l == line), "{line} missing from {after}");
+            }
+        });
+    }
+
+    #[test]
+    fn f10_reads_effective_values_and_updates_the_first_key_after_a_bom() {
+        use super::super::extra::{STARTS, selection, start};
+        let ini = "\u{FEFF}sensitivity = 2\r\nprofile = custom\r\ninvert_y = 1\r\nINVERT_Y = 0\r\nwheel_invert = 0\r\nwheel_invert =\r\n";
+        with_controls(ini.as_bytes(), |s, path| {
+            for (key, value) in [("sensitivity", "2"), ("invert_y", "0"), ("wheel_invert", "0"), ("vehicle_auto_center", "0")] {
+                let i = start(key).unwrap();
+                let choice = STARTS[i].values.iter().position(|&(v, _)| v == value).unwrap();
+                assert!(selection(s, i).selected(choice), "{key}");
+            }
+            let i = start("sensitivity").unwrap();
+            let choice = STARTS[i].values.iter().position(|&(v, _)| v == "3").unwrap();
+            set_to(s, Item::Start(i), choice);
+            let saved = std::fs::read_to_string(path).unwrap();
+            assert_eq!(saved.lines().next(), Some("\u{FEFF}sensitivity = 3.00"));
+            assert_eq!(saved.matches("sensitivity =").count(), 1);
+        });
+    }
+
+    #[test]
+    fn f10_can_override_all_four_environment_defaults() {
+        use super::super::extra::{STARTS, selection, start};
+        with_controls(b"profile = custom\r\njump = E\r\n", |s, path| {
+            for (key, initial, edit, saved) in [
+                ("sensitivity", "0.75", "2", "2.00"),
+                ("invert_y", "1", "0", "0"),
+                ("wheel_invert", "1", "0", "0"),
+                ("vehicle_auto_center", "0", "auto", "auto"),
+            ] {
+                let i = start(key).unwrap();
+                let values = STARTS[i].values;
+                let index = |value: &str| values.iter().position(|&(v, _)| v == value).unwrap();
+                assert_eq!(values_of(s, &Item::Start(i)), Some((values.len(), index(initial))), "{key}");
+                set_to(s, Item::Start(i), index(edit));
+                assert!(selection(s, i).selected(index(edit)), "{key}");
+                let text = std::fs::read_to_string(path).unwrap();
+                let line = format!("{key} = {saved}");
+                assert!(text.lines().any(|l| l == line), "{line} missing from {text}");
+            }
+        });
     }
 
     #[test]
@@ -1861,6 +2043,7 @@ mod tests {
             layout: ListLayout::new(&lines, 1, 0.0),
             chinese: false,
             title: "LARP SETTINGS".into(),
+            playtime: Some("Session 0:15   Total 2:30".into()),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
             lines,
@@ -1884,6 +2067,86 @@ mod tests {
                 no: "NO".into(),
             },
         }
+    }
+
+    /// #5116: the faster painting paints what the pixel at a time did.
+    #[test]
+    fn background_rows_are_the_gradient_at_every_pixel() {
+        for (w, h) in [(64, 36), (300, 701), (1280, 720)] {
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            background(&mut px, w, h, 204);
+            let (fw, fh) = ((w - 1) as f32, (h - 1) as f32);
+            for y in 0..h {
+                let t = y as f32 / fh;
+                let (l, r) = (mix_rgb(PLUM_TL, PLUM_BL, t), mix_rgb(PLUM_TR, PLUM_BR, t));
+                for x in 0..w {
+                    let col = mix_rgb(l, r, x as f32 / fw);
+                    let i = ((y * w + x) * 4) as usize;
+                    assert_eq!(px[i..i + 4], [col.2, col.1, col.0, 204], "{w}x{h} at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rect_fills_as_each_pixel_put() {
+        let (w, h) = (40, 24);
+        // Whole and part pixels at the edges, opaque and see-through, solid or not, and off
+        // the canvas.
+        let rects = [
+            (0.0, 0.0, 40.0, 24.0, 1.0),
+            (2.3, 1.6, 30.7, 20.2, 1.0),
+            (-5.5, 3.0, 12.25, 9.75, 1.0),
+            (4.0, 4.0, 4.6, 30.0, 1.0),
+            (1.5, 2.5, 38.5, 21.5, 0.6),
+            (10.0, 10.0, 20.0, 12.0, 1.7),
+        ];
+        for solid in [false, true] {
+            for (x0, y0, x1, y1, a) in rects {
+                let start: Vec<u8> = (0..w * h * 4).map(|i| (i * 37 % 251) as u8).collect();
+                let mut c = Canvas::new(w as u32, h as u32, false).unwrap();
+                c.px().copy_from_slice(&start);
+                c.rect(x0, y0, x1, y1, PINK, a, solid);
+                let mut want = start.clone();
+                for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
+                    let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
+                    for x in (x0.floor() as i32).max(0)..(x1.ceil() as i32).min(w) {
+                        let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
+                        let (a, i) = ((a * cx * cy).min(1.0), ((y * w + x) * 4) as usize);
+                        if a <= 0.0 {
+                            continue;
+                        }
+                        let p = &mut want[i..i + 4];
+                        (p[0], p[1], p[2]) = (mix(p[0], PINK.2, a), mix(p[1], PINK.1, a), mix(p[2], PINK.0, a));
+                        if solid {
+                            let old = if p[3] == 0 { 255.0 } else { f32::from(p[3]) };
+                            p[3] = (old + (255.0 - old) * a).round().clamp(1.0, 255.0) as u8;
+                        }
+                    }
+                }
+                assert!(c.px() == want.as_slice(), "rect {x0},{y0} to {x1},{y1} at {a}, solid {solid}");
+            }
+        }
+    }
+
+    #[test]
+    fn finish_gives_rgba_with_gdi_letters_solid() {
+        let mut c = Canvas::new(3, 1, false).unwrap();
+        c.px().copy_from_slice(&[1, 2, 3, 0, 10, 20, 30, 204, 7, 8, 9, 255]);
+        assert_eq!(c.finish(), [[3, 2, 1, 255], [30, 20, 10, 204], [9, 8, 7, 255]]);
+        // The same pixels one byte off a word: the byte path gives the same.
+        let mut bytes = vec![0u8; 13];
+        bytes[1..].copy_from_slice(&[1, 2, 3, 0, 10, 20, 30, 204, 7, 8, 9, 255]);
+        let off = &bytes[1..];
+        assert_ne!(off.as_ptr() as usize % 4, 0, "the slice is meant to be off a word");
+        assert_eq!(to_rgba(off), [[3, 2, 1, 255], [30, 20, 10, 204], [9, 8, 7, 255]]);
+    }
+
+    #[test]
+    fn the_reset_question_paints_over_all_of_the_menu() {
+        // What it covers is not painted under it: it is opaque everywhere.
+        let (_, _, px) = paint(&sample(true), 640, 360).unwrap();
+        assert!(px.iter().all(|p| p[3] == 255));
     }
 
     #[test]
@@ -1947,6 +2210,32 @@ mod tests {
         let (w, _, px) = paint(&v, 1920, 1080).expect("painted");
         // Inside the first tab, left of its name.
         assert_eq!(px[(80 * w + 84) as usize], [255; 4]);
+    }
+
+    /// How long a painting takes at the window sizes players use (#5116: at 4K it was the
+    /// most of a present), and a checksum of each picture, so a faster painting can be
+    /// shown to paint the same pixels. `cargo test --release -p larp-hle paint_times -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement; run in release with --nocapture"]
+    fn paint_times() {
+        use std::hash::{Hash, Hasher};
+        for (w, h) in [(1920, 1080), (2560, 1440), (3840, 2160), (3440, 1440)] {
+            for ask in [false, true] {
+                let v = sample(ask);
+                let mut times: Vec<f64> = (0..15)
+                    .map(|_| {
+                        let at = std::time::Instant::now();
+                        std::hint::black_box(paint(&v, w, h));
+                        at.elapsed().as_secs_f64() * 1000.0
+                    })
+                    .collect();
+                times.sort_by(f64::total_cmp);
+                let (_, _, px) = paint(&v, w, h).unwrap();
+                let mut sum = std::collections::hash_map::DefaultHasher::new();
+                px.hash(&mut sum);
+                println!("{w}x{h} ask_reset={ask}: median {:.2} ms, best {:.2} ms, checksum {:016x}", times[7], times[0], sum.finish());
+            }
+        }
     }
 
     /// A picture of the look in `LARP_MENU_SHOT` (a .ppm file), to compare with Darner's.

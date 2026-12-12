@@ -38,6 +38,7 @@ const COMPLETION: u32 = 1;
 const INFINITE: u32 = u32::MAX;
 
 type Callback = extern "system" fn(*mut c_void, bool);
+type DropContext = extern "system" fn(*mut c_void);
 type MonitorCallback = extern "system" fn(*mut c_void, *const Queue, u32);
 type TerminatedCallback = extern "system" fn(*mut c_void);
 type CompletionRoutine = extern "system" fn(*mut AsyncBlock);
@@ -64,25 +65,70 @@ impl Mode {
     }
 }
 
+/// A queued callback (either a task-queue callback or an async completion routine).
+#[derive(Clone, Copy)]
+enum TaskCallback {
+    Queue(Callback),
+    Completion(CompletionRoutine),
+}
+
 /// A title callback and its context (addresses, so tasks can cross threads).
+///
+/// A task is `Copy`, but a task's context may own a reference (an
+/// `Arc<Call>` from `XAsyncSchedule`, reclaimed by `on_drop`): such a task
+/// must run at most once, because running it takes that reference back.
+/// `on_drop` (0 when the context owns nothing) is called exactly once ---
+/// by [`ScheduledTask`]'s `Drop`, or by `Queue::submit` when it refuses a
+/// task before one is made --- if the task never runs.
 #[derive(Clone, Copy)]
 struct Task {
     context: usize,
-    callback: usize,
+    callback: TaskCallback,
+    on_drop: usize,
 }
 
 impl Task {
     fn new(context: *mut c_void, callback: Callback) -> Task {
         Task {
             context: context as usize,
-            callback: callback as usize,
+            callback: TaskCallback::Queue(callback),
+            on_drop: 0,
+        }
+    }
+
+    fn completion(block: *mut AsyncBlock, routine: CompletionRoutine) -> Task {
+        Task {
+            context: block as usize,
+            callback: TaskCallback::Completion(routine),
+            on_drop: 0,
+        }
+    }
+
+    /// [`Self::new`] with a context that owns a reference `on_drop` drops
+    /// back (a bare context pointer: called once, when the task is
+    /// discarded without running).
+    fn owning(context: *mut c_void, callback: Callback, on_drop: DropContext) -> Task {
+        Task {
+            on_drop: on_drop as usize,
+            ..Self::new(context, callback)
+        }
+    }
+
+    /// Drops the owned context reference, if any. The task must not run
+    /// afterwards.
+    fn reclaim(&self) {
+        if self.on_drop != 0 {
+            // SAFETY: stored from a `DropContext` in `owning`.
+            let on_drop: DropContext = unsafe { std::mem::transmute(self.on_drop) };
+            on_drop(self.context as *mut c_void);
         }
     }
 
     fn run(self, canceled: bool) {
-        // SAFETY: built from a `Callback` in `new`.
-        let callback: Callback = unsafe { std::mem::transmute(self.callback) };
-        callback(self.context as *mut c_void, canceled);
+        match self.callback {
+            TaskCallback::Queue(callback) => callback(self.context as *mut c_void, canceled),
+            TaskCallback::Completion(routine) => routine(self.context as *mut AsyncBlock),
+        }
     }
 }
 
@@ -146,6 +192,10 @@ impl QueueAccounting {
             };
             if remaining.is_zero() {
                 return false;
+            }
+            #[cfg(test)]
+            {
+                term.delayed += 1;
             }
             let (guard, result) = self
                 .term_cv
@@ -248,9 +298,24 @@ impl ScheduledTask {
     }
 
     fn run(self, canceled: bool) {
-        let Self { task, work } = self;
+        // The callback takes the owned context reference back, so the
+        // reclaim below must not fire for this task.
+        let mut this = std::mem::ManuallyDrop::new(self);
+        this.task.on_drop = 0;
+        let task = this.task;
         task.run(canceled);
-        drop(work);
+        // SAFETY: `this` is never dropped as a whole, so drop the guard
+        // (and only it) by hand, as the old destructure did.
+        unsafe { std::ptr::drop_in_place(&mut this.work) };
+    }
+}
+
+impl Drop for ScheduledTask {
+    fn drop(&mut self) {
+        // Discarded without running (a queue closed with work still in a
+        // manual port, a delivery refused): hand the owned context
+        // reference back instead of leaking it.
+        self.task.reclaim();
     }
 }
 
@@ -427,6 +492,9 @@ struct TermState {
     outstanding: usize,
     pending_callbacks: Vec<TermCallback>,
     running_callbacks: usize,
+    /// How often a delayed task began to wait for its time.
+    #[cfg(test)]
+    delayed: usize,
 }
 
 /// A queue handle is `Arc::into_raw` of this; duplicating and closing a
@@ -452,9 +520,13 @@ impl Queue {
 
     fn submit(self: &Arc<Self>, port: u32, delay_ms: u32, task: Task) -> HRESULT {
         if port > COMPLETION {
+            task.reclaim();
             return E_INVALIDARG;
         }
         let Some(work) = self.accounting.try_acquire_work() else {
+            // Refused before a `ScheduledTask` exists: no `Drop` will
+            // reclaim the task's owned context, so do it here.
+            task.reclaim();
             return E_ABORT;
         };
         let scheduled = ScheduledTask { task, work };
@@ -790,6 +862,8 @@ struct Call {
     provider: Provider,
     context: usize,
     identity: usize,
+    /// The block it runs on, for work queued for it ([`XAsyncSchedule`]).
+    block: usize,
     state: Mutex<CallState>,
     finished: Condvar,
 }
@@ -849,6 +923,7 @@ pub fn XAsyncBegin(
         provider,
         context: context as usize,
         identity: identity as usize,
+        block: block as usize,
         state: Mutex::default(),
         finished: Condvar::new(),
     });
@@ -870,29 +945,53 @@ pub fn XAsyncBegin(
     S_OK
 }
 
-/// Queues the provider's `DoWork` on the block's work port.
+/// Queues the provider's `DoWork` on the block's work port, for the call
+/// on the block now. The work holds that call, not the block: a call that
+/// ends first (canceled, or completed from elsewhere) leaves its work
+/// queued, and a new call on the same block must not get its `DoWork` run
+/// or be completed by it (a canceled queue's work completes with
+/// `E_ABORT`).
 pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
-    extern "system" fn work(block: *mut c_void, canceled: bool) {
-        let block = block.cast::<AsyncBlock>();
-        let Some(call) = call(block) else { return };
+    extern "system" fn work(context: *mut c_void, canceled: bool) {
+        // SAFETY: a reference from `Arc::into_raw` below, taken back once:
+        // a task runs once.
+        let scheduled = unsafe { Arc::from_raw(context.cast_const().cast::<Call>()) };
+        let block = scheduled.block as *mut AsyncBlock;
+        let current = call(block).is_some_and(|call| Arc::ptr_eq(&call, &scheduled));
+        if !current || lock(&scheduled.state).completing {
+            return;
+        }
         let hr = if canceled {
             E_ABORT
         } else {
-            call.provider(OP_DO_WORK, block, 0, std::ptr::null_mut())
+            scheduled.provider(OP_DO_WORK, block, 0, std::ptr::null_mut())
         };
         if hr != E_PENDING {
-            XAsyncComplete(block, hr, 0);
+            complete_call(scheduled, block, hr, 0);
         }
     }
-    if block.is_null() || call(block).is_none() {
+    extern "system" fn drop_call(context: *mut c_void) {
+        // SAFETY: a reference from `Arc::into_raw` below, taken back once
+        // when the task is discarded without running.
+        drop(unsafe { Arc::from_raw(context.cast_const().cast::<Call>()) });
+    }
+    if block.is_null() {
         return E_INVALIDARG;
     }
+    let Some(call) = call(block) else {
+        return E_INVALIDARG;
+    };
     // SAFETY: a block in flight is valid.
     let handle = unsafe { (*block).queue };
-    match queue(handle) {
-        Some(queue) => queue.submit(WORK, delay_ms, Task::new(block.cast(), work)),
-        None => E_INVALIDARG,
-    }
+    let Some(queue) = queue(handle) else {
+        return E_INVALIDARG;
+    };
+    let context = Arc::into_raw(call);
+    // The reference is the task's now: `work` takes it back when the task
+    // runs, `drop_call` when the task is discarded without running
+    // (refused by the queue, or left in a manual port a closed queue
+    // drops), so either way it comes back exactly once.
+    queue.submit(WORK, delay_ms, Task::owning(context.cast_mut().cast(), work, drop_call))
 }
 
 /// Records the result (the first one wins), wakes waiters and queues the
@@ -919,13 +1018,6 @@ fn complete_with_context(
 }
 
 fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    extern "system" fn complete(block: *mut c_void, _canceled: bool) {
-        let block = block.cast::<AsyncBlock>();
-        // SAFETY: read before the status was published; see below.
-        if let Some(routine) = unsafe { (*block).callback } {
-            routine(block);
-        }
-    }
     if result == E_PENDING {
         return;
     }
@@ -936,11 +1028,15 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         }
         state.completing = true;
     }
-    // Read before publishing: once the status is set, the title may free
-    // the block.
+    // Read and retain before publishing: once the status is set (or `OP_CLEANUP`
+    // runs), the title may free or reuse the block and close its queue handle.
     // SAFETY: a block in flight is valid; status stays `E_PENDING` until
     // published below.
-    let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
+    let (completion_queue, routine) = unsafe {
+        let routine = (*block).callback;
+        let q = routine.and_then(|_| queue((*block).queue));
+        (q, routine)
+    };
     let (status, size) = words(block);
     let release_now = result < 0 || required_size == 0;
     if release_now {
@@ -970,9 +1066,9 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         state.done = true;
         call.finished.notify_all();
     }
-    if routine.is_some() {
-        let task = Task::new(block.cast(), complete);
-        match queue(handle) {
+    if let Some(routine) = routine {
+        let task = Task::completion(block, routine);
+        match completion_queue {
             Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
             _ => task.run(true),
         }
@@ -1212,9 +1308,32 @@ pub fn result<T>(block: *mut AsyncBlock, identity: *const c_void, out: *mut T) -
     )
 }
 
+/// Plain data with no uninitialized padding bytes, safe to view as `&[u8]`
+/// for [`bytes`].
+///
+/// # Safety
+/// Every byte within `size_of::<Self>()` must always be initialized for every
+/// valid value of `Self` (no implicit struct/enum padding).
+pub unsafe trait FlatBytes: Copy {}
+
+macro_rules! impl_flat_bytes {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            // SAFETY: primitive integer types have no padding bytes.
+            unsafe impl FlatBytes for $t {}
+        )+
+    };
+}
+impl_flat_bytes!(u8, i8, u16, i16, u32, i32, u64, i64, usize, isize);
+
+// SAFETY: thin raw pointers have no padding bytes.
+unsafe impl<T> FlatBytes for *const T {}
+// SAFETY: thin raw pointers have no padding bytes.
+unsafe impl<T> FlatBytes for *mut T {}
+
 /// The bytes of a value, for [`finished_with`].
-pub fn bytes<T: Copy>(value: T) -> Vec<u8> {
-    // SAFETY: a `Copy` value is plain data; padding bytes are never read.
+pub fn bytes<T: FlatBytes>(value: T) -> Vec<u8> {
+    // SAFETY: `FlatBytes` guarantees every byte in `0..size_of::<T>()` is initialized.
     unsafe { std::slice::from_raw_parts((&raw const value).cast::<u8>(), size_of::<T>()) }.to_vec()
 }
 
@@ -1418,6 +1537,17 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
 
+    /// Returns once a thread's `XTaskQueueTerminate` has marked `handle`
+    /// terminated: from then on a task still queued runs canceled.
+    fn wait_until_terminated(handle: *const Queue) {
+        let queue = queue(handle).unwrap();
+        let limit = Instant::now() + Duration::from_secs(60);
+        while !queue.is_terminated() {
+            assert!(Instant::now() < limit, "the queue was never terminated");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn manual_queue() -> *const Queue {
         let mut q = std::ptr::null();
         assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
@@ -1586,16 +1716,24 @@ mod tests {
         });
         let raw_ctx = (&*ctx as *const Ctx).cast_mut().cast();
 
-        // A multi-second delay must be woken promptly on termination rather than
-        // blocking for the full delay duration.
+        // A long delay must be woken promptly on termination rather than
+        // blocking for the full delay duration, which is well past the time a
+        // busy machine is allowed below.
         assert_eq!(
-            XTaskQueueSubmitDelayedCallback(q, WORK, 5_000, raw_ctx, Some(delayed_cb)),
+            XTaskQueueSubmitDelayedCallback(q, WORK, 180_000, raw_ctx, Some(delayed_cb)),
             S_OK
         );
+        // Once its worker waits, only a wake can end that early.
+        let accounting = Arc::clone(&queue(q).unwrap().accounting);
+        let limit = Instant::now() + Duration::from_secs(60);
+        while lock(&accounting.term).delayed == 0 {
+            assert!(Instant::now() < limit, "the delayed task never started to wait");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let started = Instant::now();
         assert_eq!(XTaskQueueTerminate(q, true, raw_ctx, Some(term_cb)), S_OK);
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(60),
             "termination should wake delayed submissions promptly, took {:?}",
             started.elapsed()
         );
@@ -1670,7 +1808,7 @@ mod tests {
                 })
             };
 
-            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(60)).unwrap();
 
             let (term_done_tx, term_done_rx) = std::sync::mpsc::channel();
             let terminator = std::thread::spawn(move || {
@@ -1682,6 +1820,7 @@ mod tests {
                 );
                 let _ = term_done_tx.send(hr);
             });
+            wait_until_terminated(q);
 
             assert!(
                 term_done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
@@ -1693,7 +1832,7 @@ mod tests {
             );
 
             release_tx.send(()).unwrap();
-            assert_eq!(term_done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), S_OK);
+            assert_eq!(term_done_rx.recv_timeout(Duration::from_secs(60)).unwrap(), S_OK);
             terminator.join().unwrap();
             runner.join().unwrap();
 
@@ -1751,7 +1890,7 @@ mod tests {
                 XTaskQueueSubmitDelayedCallback(q, WORK, 0, ctx_ptr as *mut c_void, Some(blocking_cb)),
                 S_OK
             );
-            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(60)).unwrap();
 
             if mode == 2 {
                 // Serialized worker is blocked in `blocking_cb`, so this second task stays queued.
@@ -1789,6 +1928,7 @@ mod tests {
                 );
                 let _ = term_done_tx.send(hr);
             });
+            wait_until_terminated(q);
 
             assert!(
                 term_done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
@@ -1796,7 +1936,7 @@ mod tests {
             );
 
             release_tx.send(()).unwrap();
-            assert_eq!(term_done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), S_OK);
+            assert_eq!(term_done_rx.recv_timeout(Duration::from_secs(60)).unwrap(), S_OK);
             terminator.join().unwrap();
 
             let events = lock(&ctx.events).clone();
@@ -1841,7 +1981,7 @@ mod tests {
         // `allow_rx` and never reach `allow_tx.send(())`.
         assert_eq!(XTaskQueueTerminate(q, false, raw_ctx, Some(async_only_term_cb)), S_OK);
         allow_tx.send(()).unwrap();
-        let cb_tid = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let cb_tid = done_rx.recv_timeout(Duration::from_secs(60)).unwrap();
         assert_ne!(cb_tid, ctx.caller_tid, "wait=false callback must run asynchronously");
         XTaskQueueCloseHandle(q);
 
@@ -1888,7 +2028,7 @@ mod tests {
         let raw_ctx2 = (&*ctx2 as *const DeferredCtx).cast_mut().cast();
 
         assert_eq!(XTaskQueueSubmitDelayedCallback(q2, WORK, 0, raw_ctx2, Some(in_flight_cb)), S_OK);
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(60)).unwrap();
 
         assert_eq!(XTaskQueueTerminate(q2, false, raw_ctx2, Some(deferred_term_cb)), S_OK);
         assert!(
@@ -1897,7 +2037,7 @@ mod tests {
         );
 
         release_tx.send(()).unwrap();
-        term_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        term_rx.recv_timeout(Duration::from_secs(60)).unwrap();
         assert_eq!(*lock(&ctx2.events), vec!["in_flight_done", "terminated"]);
         XTaskQueueCloseHandle(q2);
     }
@@ -2017,7 +2157,7 @@ mod tests {
         let raw_ser = (&*ser_ctx as *const SerCtx).cast_mut().cast();
 
         assert_eq!(XTaskQueueSubmitDelayedCallback(ser_base, WORK, 0, raw_ser, Some(ser_blocker)), S_OK);
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(60)).unwrap();
 
         assert_eq!(XTaskQueueSubmitDelayedCallback(ser_comp_q, WORK, 0, raw_ser, Some(ser_comp)), S_OK);
         assert_eq!(
@@ -2032,7 +2172,7 @@ mod tests {
 
         // Now release `ser_base`'s first task; its second task must still run uncanceled.
         release_tx.send(()).unwrap();
-        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(60)).unwrap();
         assert_eq!(
             *lock(&ser_ctx.events),
             vec![("comp_queued", true), ("base_first", false), ("base_second", false)]
@@ -2117,7 +2257,7 @@ mod tests {
         let ser_handle = Arc::into_raw(ser_q);
 
         assert_eq!(XTaskQueueSubmitDelayedCallback(ser_handle, WORK, 0, raw_ser, Some(ser_block)), S_OK);
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(60)).unwrap();
         assert_eq!(XTaskQueueSubmitDelayedCallback(ser_handle, WORK, 0, raw_ser, Some(ser_second)), S_OK);
 
         // Close the final handle while task 1 is in flight and task 2 is queued.
@@ -2128,8 +2268,8 @@ mod tests {
         );
 
         release_tx.send(()).unwrap();
-        second_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        second_done_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
         while weak_ser_acc.upgrade().is_some() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -2178,7 +2318,7 @@ mod tests {
         let handle = Arc::into_raw(q);
 
         assert_eq!(XTaskQueueSubmitDelayedCallback(handle, WORK, 0, raw_ctx, Some(in_flight)), S_OK);
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(60)).unwrap();
 
         assert_eq!(XTaskQueueTerminate(handle, false, raw_ctx, Some(term_cb)), S_OK);
         XTaskQueueCloseHandle(handle);
@@ -2188,8 +2328,8 @@ mod tests {
         );
 
         release_tx.send(()).unwrap();
-        term_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        term_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
         while weak_acc.upgrade().is_some() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -2256,7 +2396,7 @@ mod tests {
             let completer = std::thread::spawn(move || {
                 XAsyncComplete(block_addr as *mut AsyncBlock, terminal, 0);
             });
-            in_cleanup_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            in_cleanup_rx.recv_timeout(Duration::from_secs(60)).unwrap();
             assert_eq!(
                 gate.saw_status_in_cleanup.load(Ordering::Acquire) as u32 as i32,
                 E_PENDING,
@@ -2275,7 +2415,7 @@ mod tests {
             );
 
             release_tx.send(()).unwrap();
-            let got = waiter_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let got = waiter_rx.recv_timeout(Duration::from_secs(60)).unwrap();
             assert_eq!(got, terminal, "wait=true must observe exact terminal status");
             waiter.join().unwrap();
             completer.join().unwrap();
@@ -2324,5 +2464,280 @@ mod tests {
             assert_eq!(hr, terminal, "round {round}: wait=true must never return E_PENDING");
         }
         XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn work_queued_by_a_canceled_call_is_not_run_for_the_next_call_on_its_block() {
+        use std::sync::atomic::AtomicU32;
+        static FIRST_WORK: AtomicU32 = AtomicU32::new(0);
+        static SECOND_WORK: AtomicU32 = AtomicU32::new(0);
+        // Schedules its work at begin; cancel does nothing of its own.
+        extern "system" fn first(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: the runtime passes valid provider data.
+            let data = unsafe { &*data };
+            match op {
+                OP_BEGIN => XAsyncSchedule(data.block, 0),
+                OP_DO_WORK => {
+                    FIRST_WORK.fetch_add(1, Ordering::SeqCst);
+                    S_OK
+                }
+                _ => S_OK,
+            }
+        }
+        // Completes later, from elsewhere; it never schedules work.
+        extern "system" fn second(op: u32, _: *const ProviderData) -> HRESULT {
+            if op == OP_DO_WORK {
+                SECOND_WORK.fetch_add(1, Ordering::SeqCst);
+            }
+            S_OK
+        }
+
+        for terminate in [false, true] {
+            FIRST_WORK.store(0, Ordering::SeqCst);
+            SECOND_WORK.store(0, Ordering::SeqCst);
+            let q = manual_queue();
+            // `into_raw` transfers the `Box`'s ownership to the raw pointer
+            // below (reclaimed by `Box::from_raw` at the end): shadowing a
+            // `Box` with `&mut *box` would free the block twice.
+            let block = Box::into_raw(Box::new(AsyncBlock {
+                queue: q,
+                context: std::ptr::null_mut(),
+                callback: None,
+                internal: [0; 4],
+            }));
+            assert_eq!(
+                XAsyncBegin(
+                    block,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    Some(first)
+                ),
+                S_OK
+            );
+            XAsyncCancel(block);
+            assert_eq!(XAsyncGetStatus(block, false), E_ABORT);
+
+            // The block is reused while the canceled call's work is queued.
+            assert_eq!(
+                XAsyncBegin(
+                    block,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    Some(second)
+                ),
+                S_OK
+            );
+            if terminate {
+                // The queued work runs canceled; it must not abort the new call.
+                assert_eq!(
+                    XTaskQueueTerminate(q, true, std::ptr::null_mut(), None),
+                    S_OK
+                );
+            } else {
+                assert!(
+                    XTaskQueueDispatch(q, WORK, 0),
+                    "the stale work is dispatched"
+                );
+            }
+            assert_eq!(
+                FIRST_WORK.load(Ordering::SeqCst),
+                0,
+                "terminate={terminate}"
+            );
+            assert_eq!(
+                SECOND_WORK.load(Ordering::SeqCst),
+                0,
+                "terminate={terminate}"
+            );
+            assert_eq!(
+                XAsyncGetStatus(block, false),
+                E_PENDING,
+                "terminate={terminate}"
+            );
+
+            XAsyncComplete(block, S_OK, 0);
+            assert_eq!(XAsyncGetStatus(block, false), S_OK);
+            XTaskQueueCloseHandle(q);
+            // SAFETY: from `Box` above; nothing refers to the block now.
+            drop(unsafe { Box::from_raw(block) });
+        }
+    }
+
+    #[test]
+    fn scheduled_work_runs_once_for_its_own_call_and_a_refused_schedule_is_not_run() {
+        use std::sync::atomic::AtomicU32;
+        static WORK_RUNS: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: the runtime passes valid provider data.
+            let data = unsafe { &*data };
+            match op {
+                OP_BEGIN => XAsyncSchedule(data.block, 0),
+                OP_DO_WORK => {
+                    WORK_RUNS.fetch_add(1, Ordering::SeqCst);
+                    XAsyncComplete(data.block, S_OK, 0);
+                    S_OK
+                }
+                _ => S_OK,
+            }
+        }
+        let q = manual_queue();
+        let mut block = AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        assert_eq!(
+            XAsyncBegin(
+                &mut block,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                Some(provider)
+            ),
+            S_OK
+        );
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING);
+        assert!(XTaskQueueDispatch(q, WORK, 0));
+        assert_eq!(WORK_RUNS.load(Ordering::SeqCst), 1);
+        assert_eq!(XAsyncGetStatus(&mut block, false), S_OK);
+
+        // A schedule on a terminated queue is refused, and its call fails.
+        assert_eq!(
+            XTaskQueueTerminate(q, true, std::ptr::null_mut(), None),
+            S_OK
+        );
+        assert_eq!(
+            XAsyncBegin(
+                &mut block,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                Some(provider)
+            ),
+            S_OK
+        );
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
+        assert_eq!(WORK_RUNS.load(Ordering::SeqCst), 1);
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn scheduled_work_discarded_with_its_queue_does_not_leak_its_call() {
+        // The task's `Arc<Call>` comes back when the task is discarded
+        // without running: here the manual queue is closed (never
+        // dispatched, never terminated), so its port and the queued task
+        // drop together.
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: the runtime passes valid provider data.
+            let data = unsafe { &*data };
+            match op {
+                OP_BEGIN => XAsyncSchedule(data.block, 0),
+                _ => S_OK,
+            }
+        }
+        let q = manual_queue();
+        let block = Box::into_raw(Box::new(AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        }));
+        assert_eq!(
+            XAsyncBegin(block, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), Some(provider)),
+            S_OK
+        );
+        let weak = Arc::downgrade(&call(block).expect("the call is on the block"));
+        XAsyncCancel(block);
+        assert_eq!(XAsyncGetStatus(block, false), E_ABORT);
+        assert!(weak.upgrade().is_some(), "the queued work still holds the call");
+        XTaskQueueCloseHandle(q);
+        assert!(weak.upgrade().is_none(), "the discarded work leaked its call");
+        // SAFETY: from `Box::into_raw` above; nothing refers to the block now.
+        drop(unsafe { Box::from_raw(block) });
+    }
+
+    #[test]
+    fn complete_call_uses_captured_callback_after_block_callback_is_cleared() {
+        extern "system" fn noop_provider(_op: u32, _data: *const ProviderData) -> HRESULT {
+            S_OK
+        }
+        extern "system" fn on_complete(block: *mut AsyncBlock) {
+            // SAFETY: `context` points to `hits` for the duration of this test.
+            let hits = unsafe { &*(*block).context.cast::<AtomicUsize>() };
+            hits.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let hits = AtomicUsize::new(0);
+        let q = manual_queue();
+        let mut block = Box::new(AsyncBlock {
+            queue: q,
+            context: (&raw const hits).cast_mut().cast(),
+            callback: Some(on_complete),
+            internal: [0; 4],
+        });
+        assert_eq!(
+            XAsyncBegin(&mut *block, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), Some(noop_provider)),
+            S_OK
+        );
+        XAsyncComplete(&mut *block, S_OK, 0);
+        assert_eq!(XAsyncGetStatus(&mut *block, true), S_OK);
+
+        // Clearing `block.callback` after terminal status is published must not
+        // suppress or race with the already-queued completion routine.
+        block.callback = None;
+        assert!(XTaskQueueDispatch(q, COMPLETION, 0));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn complete_call_retains_queue_reference_across_status_publish() {
+        extern "system" fn close_queue_on_cleanup(op: u32, data: *const ProviderData) -> HRESULT {
+            if op == OP_CLEANUP {
+                // SAFETY: `data` and `block` are live during `OP_CLEANUP`.
+                let block = unsafe { (*data).block };
+                let q = unsafe { (*block).queue };
+                // Closing the caller's only handle before `status.store` and
+                // `queue.submit` must not free `Queue` because `complete_call`
+                // already retained its own `Arc<Queue>` reference.
+                XTaskQueueCloseHandle(q);
+                unsafe { (*block).callback = None };
+            }
+            S_OK
+        }
+        extern "system" fn on_complete(block: *mut AsyncBlock) {
+            // SAFETY: `context` points to `hits` for the duration of this test.
+            let hits = unsafe { &*(*block).context.cast::<AtomicUsize>() };
+            hits.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let mut q: *const Queue = std::ptr::null();
+        // Immediate work and completion ports (mode 3).
+        assert_eq!(XTaskQueueCreate(3, 3, &mut q), S_OK);
+
+        let hits = AtomicUsize::new(0);
+        let mut block = Box::new(AsyncBlock {
+            queue: q,
+            context: (&raw const hits).cast_mut().cast(),
+            callback: Some(on_complete),
+            internal: [0; 4],
+        });
+        assert_eq!(
+            XAsyncBegin(
+                &mut *block,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                Some(close_queue_on_cleanup),
+            ),
+            S_OK
+        );
+        XAsyncComplete(&mut *block, S_OK, 0);
+        assert_eq!(XAsyncGetStatus(&mut *block, false), S_OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

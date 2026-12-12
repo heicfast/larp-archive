@@ -149,7 +149,44 @@ const MAX_MEETS: usize = 1 << 18;
 /// the conditions no lane satisfies.
 #[derive(Debug, Default)]
 pub struct Meets {
-    none: Set<Box<[u32]>>,
+    /// (only looked up in and added to, never walked: its hash orders nothing)
+    none: HashSet<Box<[u32]>, BuildHasherDefault<FxWords>>,
+}
+
+/// [`Fx`] eight bytes a step: a condition set of [`Meets`] is hashed as one slice, which
+/// [`Fx`] takes a byte at a time.
+#[derive(Default)]
+struct FxWords(Fx);
+
+impl Hasher for FxWords {
+    fn finish(&self) -> u64 {
+        self.0.finish()
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut words = bytes.chunks_exact(8);
+        for w in &mut words {
+            self.0.write_u64(u64::from_le_bytes(w.try_into().expect("eight bytes")));
+        }
+        let rest = words.remainder();
+        if !rest.is_empty() {
+            let mut last = [0; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.0.write_u64(u64::from_le_bytes(last));
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.0.write_u32(n);
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0.write_u64(n);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.0.write_usize(n);
+    }
 }
 
 /// Bits of a node number in a slot of [`Bools::unique`] (every node number is below
@@ -249,20 +286,138 @@ impl Bools {
     /// table's order, so the same function. `memo` holds the nodes of `other` this
     /// made before. Every atom of `other` has a variable here.
     fn import(&mut self, other: &Bools, x: Bool, memo: &mut Map<Bool, Bool>) -> Bool {
+        self.import_bounded(other, x, memo, MAX_NODES)
+            .unwrap_or(Bool::FALSE)
+    }
+
+    /// Bounded [`Self::import`]: aborts and returns `None` if building `x` would grow
+    /// `self.nodes` past `limit`, without poisoning `self.overflow` (unless `MAX_NODES`
+    /// itself is reached) or inserting partial results into `memo`.
+    fn import_bounded(
+        &mut self,
+        other: &Bools,
+        x: Bool,
+        memo: &mut Map<Bool, Bool>,
+        limit: usize,
+    ) -> Option<Bool> {
         if x == Bool::TRUE || x == Bool::FALSE {
-            return x;
+            return Some(x);
         }
         if let Some(&r) = memo.get(&x) {
-            return r;
+            return Some(r);
         }
         let (v, lo, hi) = other.nodes[x.0 as usize];
-        let lo = self.import(other, lo, memo);
-        let hi = self.import(other, hi, memo);
+        let lo = self.import_bounded(other, lo, memo, limit)?;
+        let hi = self.import_bounded(other, hi, memo, limit)?;
         let var = self.ids[&other.atoms[v as usize]];
-        let var = self.mk(var, Bool::FALSE, Bool::TRUE);
-        let r = self.ite(var, hi, lo);
+        let var = self.mk_bounded(var, Bool::FALSE, Bool::TRUE, limit)?;
+        let r = self.ite_bounded(var, hi, lo, limit)?;
         memo.insert(x, r);
-        r
+        Some(r)
+    }
+
+    /// Number of non-constant BDD nodes reachable from `b` (stopping at nodes
+    /// where `is_cached(n)` holds), capped at `cap`.
+    pub(crate) fn uncached_ops(
+        &self,
+        b: Bool,
+        cap: usize,
+        mut is_cached: impl FnMut(Bool) -> bool,
+    ) -> usize {
+        if cap == 0 || b == Bool::FALSE || b == Bool::TRUE || is_cached(b) {
+            return 0;
+        }
+        let mut seen: Set<Bool> = Set::default();
+        let mut stack = vec![b];
+        let mut count = 0usize;
+        while let Some(cur) = stack.pop() {
+            if cur == Bool::FALSE || cur == Bool::TRUE || is_cached(cur) || !seen.insert(cur) {
+                continue;
+            }
+            count += 1;
+            if count >= cap {
+                return cap;
+            }
+            let (v, lo, hi) = self.nodes[cur.0 as usize];
+            if v != TERMINAL {
+                stack.push(lo);
+                stack.push(hi);
+            }
+        }
+        count
+    }
+
+    /// Looks up `(v, lo, hi)` in `self.unique` without creating any node.
+    fn lookup_mk(&self, v: u32, lo: Bool, hi: Bool) -> Option<Bool> {
+        if lo == hi {
+            return Some(lo);
+        }
+        let h = unique_hash(v, lo, hi);
+        let tag = unique_slot(h, Bool::FALSE);
+        let mask = self.unique.len() - 1;
+        let mut at = h as usize & mask;
+        loop {
+            let slot = self.unique[at];
+            if slot == 0 {
+                return None;
+            }
+            let b = Bool(slot & ((1 << NODE_BITS) - 1));
+            if slot ^ b.0 == tag && self.nodes[b.0 as usize] == (v, lo, hi) {
+                return Some(b);
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    /// Returns the existing node for `!b` if already present in this table,
+    /// without mutating the table.
+    pub(crate) fn lookup_not(&self, b: Bool) -> Option<Bool> {
+        fn go(
+            s: &Bools,
+            b: Bool,
+            memo: &mut Map<Bool, Bool>,
+            budget: &mut usize,
+        ) -> Option<Bool> {
+            if b == Bool::FALSE {
+                return Some(Bool::TRUE);
+            }
+            if b == Bool::TRUE {
+                return Some(Bool::FALSE);
+            }
+            if let Some(&r) = memo.get(&b) {
+                return Some(r);
+            }
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            let (v, lo, hi) = s.nodes[b.0 as usize];
+            let nlo = go(s, lo, memo, budget)?;
+            let nhi = go(s, hi, memo, budget)?;
+            let r = s.lookup_mk(v, nlo, nhi)?;
+            memo.insert(b, r);
+            Some(r)
+        }
+        let mut budget = 256usize;
+        go(self, b, &mut Map::default(), &mut budget)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_new() -> Self {
+        Bools::new()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_atom(&mut self, atom: Atom, born: usize) -> Bool {
+        self.atom(atom, born)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
+        self.ite(f, g, h)
     }
 
     /// The atom tested at the top of `b` and the results when it is false
@@ -306,8 +461,12 @@ impl Bools {
     }
 
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
+        self.mk_bounded(v, lo, hi, MAX_NODES).unwrap_or(Bool::FALSE)
+    }
+
+    fn mk_bounded(&mut self, v: u32, lo: Bool, hi: Bool, limit: usize) -> Option<Bool> {
         if lo == hi {
-            return lo;
+            return Some(lo);
         }
         let h = unique_hash(v, lo, hi);
         let tag = unique_slot(h, Bool::FALSE);
@@ -320,14 +479,18 @@ impl Bools {
             }
             let b = Bool(slot & ((1 << NODE_BITS) - 1));
             if slot ^ b.0 == tag && self.nodes[b.0 as usize] == (v, lo, hi) {
-                return b;
+                return Some(b);
             }
             at = (at + 1) & mask;
         }
         if self.nodes.len() >= MAX_NODES {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
-            return Bool::FALSE;
+            return None;
+        }
+        if self.nodes.len() >= limit {
+            // Per-call budget exhausted: abort without poisoning `self.overflow`.
+            return None;
         }
         let b = Bool(self.nodes.len() as u32);
         self.nodes.push((v, lo, hi));
@@ -336,7 +499,7 @@ impl Bools {
         } else {
             self.unique[at] = unique_slot(h, b);
         }
-        b
+        Some(b)
     }
 
     /// `unique` made again, with `slots` slots, from `nodes`.
@@ -362,7 +525,13 @@ impl Bools {
         }
     }
 
-    fn ite(&mut self, mut f: Bool, mut g: Bool, mut h: Bool) -> Bool {
+    fn ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
+        self.ite_bounded(f, g, h, MAX_NODES).unwrap_or(Bool::FALSE)
+    }
+
+    /// [`Self::ite`] that gives up (`None`) once building it would grow `self.nodes`
+    /// past `limit`; see [`Self::mk_bounded`].
+    fn ite_bounded(&mut self, mut f: Bool, mut g: Bool, mut h: Bool, limit: usize) -> Option<Bool> {
         if f == g {
             g = Bool::TRUE;
         }
@@ -370,13 +539,13 @@ impl Bools {
             h = Bool::FALSE;
         }
         if f == Bool::TRUE || g == h {
-            return g;
+            return Some(g);
         }
         if f == Bool::FALSE {
-            return h;
+            return Some(h);
         }
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
-            return f;
+            return Some(f);
         }
         if h == Bool::FALSE && g.0 < f.0 {
             std::mem::swap(&mut f, &mut g);
@@ -386,16 +555,16 @@ impl Bools {
         let slot = memo_slot(f, g, h, self.memo.len());
         let e = self.memo[slot];
         if e[0] == f.0 && e[1] == g.0 && e[2] == h.0 {
-            return Bool(e[3]);
+            return Some(Bool(e[3]));
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
         let v = top(f).min(top(g)).min(top(h));
         let ((f0, f1), (g0, g1), (h0, h1)) = (self.split(f, v), self.split(g, v), self.split(h, v));
-        let lo = self.ite(f0, g0, h0);
-        let hi = self.ite(f1, g1, h1);
-        let r = self.mk(v, lo, hi);
+        let lo = self.ite_bounded(f0, g0, h0, limit)?;
+        let hi = self.ite_bounded(f1, g1, h1, limit)?;
+        let r = self.mk_bounded(v, lo, hi, limit)?;
         self.memo_put(f, g, h, r);
-        r
+        Some(r)
     }
 
     pub(crate) fn and(&mut self, mut a: Bool, mut b: Bool) -> Bool {
@@ -478,6 +647,8 @@ impl Bools {
         r
     }
 
+    // (the table grows, keeping its results, while it is an eighth full, up to its cap: a
+    // larger one forgets less)
     #[inline]
     fn memo_put(&mut self, f: Bool, g: Bool, h: Bool, r: Bool) {
         self.memo_stored += 1;
@@ -877,6 +1048,10 @@ pub(crate) struct Reordered {
     b: Bools,
     /// The nodes of the structurisation's table imported so far, and theirs here.
     from: Map<Bool, Bool>,
+    /// Nodes of `of` whose reversed BDD exceeded the per-call node budget (mapped to
+    /// the budget tried), so repeated calls abort in O(1) without wasting nodes or
+    /// poisoning `self.b.overflow`.
+    rejected: Map<Bool, usize>,
     /// Diagnostics builds: a table with the structurisation's nodes, and the nodes of
     /// this one imported back into it.
     back: Option<(Bools, Map<Bool, Bool>)>,
@@ -888,14 +1063,35 @@ impl Reordered {
         Reordered {
             b: of.reversed(),
             from: Map::default(),
+            rejected: Map::default(),
             back: None,
         }
     }
 
-    /// `x`, a node of `of` (the table this was made for), as a node here; `None` once
-    /// this table is full.
+    /// `x`, a node of `of` (the table this was made for), as a node here; `None` if
+    /// importing `x` exceeds its per-call node budget or the table is full.
     pub(crate) fn import(&mut self, of: &Bools, x: Bool) -> Option<Bool> {
-        let r = self.b.import(of, x, &mut self.from);
+        if x == Bool::TRUE || x == Bool::FALSE {
+            return Some(x);
+        }
+        if let Some(&r) = self.from.get(&x) {
+            return Some(r);
+        }
+        if self.b.overflowed() {
+            return None;
+        }
+        let orig_nodes = of.uncached_ops(x, 512, |_| false);
+        let budget = 64usize.max(orig_nodes.saturating_mul(4));
+        if self.rejected.get(&x).is_some_and(|&tried| budget <= tried) {
+            return None;
+        }
+        let limit = self.b.nodes.len().saturating_add(budget).min(MAX_NODES);
+        let Some(r) = self.b.import_bounded(of, x, &mut self.from, limit) else {
+            if !self.b.overflowed() {
+                self.rejected.insert(x, budget);
+            }
+            return None;
+        };
         if self.b.overflowed() {
             return None;
         }
@@ -914,6 +1110,16 @@ impl Reordered {
     /// [`Bools::node`] of a node of this table.
     pub(crate) fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
         self.b.node(b)
+    }
+
+    /// [`Bools::uncached_ops`] of a node of this table.
+    pub(crate) fn uncached_ops(
+        &self,
+        b: Bool,
+        cap: usize,
+        is_cached: impl FnMut(Bool) -> bool,
+    ) -> usize {
+        self.b.uncached_ops(b, cap, is_cached)
     }
 }
 
@@ -1019,10 +1225,7 @@ thread_local! {
 /// lane-mask branch is taken ([`Atom::QuadLive`] not made): for a program whose form with
 /// them going on with their quad does not translate.
 pub fn without_live_quads<T>(f: impl FnOnce() -> T) -> T {
-    let was = LIVE_QUADS.replace(false);
-    let r = f();
-    LIVE_QUADS.set(was);
-    r
+    crate::scope::with_cell(&LIVE_QUADS, false, f)
 }
 
 /// Builds the per-lane form of `program`.
@@ -2338,6 +2541,30 @@ mod tests {
         assert_eq!(b.nodes, c.nodes);
     }
 
+    /// [`Meets::none`] adds a `Box<[u32]>` and looks up a `&[u32]` cut from a longer slice:
+    /// [`FxWords`] must hash the two alike, an odd count of `u32`s (half a last word) too, and
+    /// the zeros that fill that half word must not make `[x]` the same as `[x, 0]`.
+    #[test]
+    fn fx_words_hashes_a_boxed_condition_set_as_its_slice() {
+        use std::hash::BuildHasher;
+        let words = BuildHasherDefault::<FxWords>::default();
+        let work: Vec<u32> = (0..9).map(|n| 0x9E37_79B9u32.wrapping_mul(n + 1)).collect();
+        let mut seen = Meets::default();
+        for len in 0..=6 {
+            let cut = &work[3..3 + len];
+            let boxed: Box<[u32]> = cut.into();
+            assert_eq!(words.hash_one(&boxed), words.hash_one(cut), "length {len}");
+            assert!(!seen.none.contains(cut), "length {len}");
+            seen.none.insert(boxed);
+            assert!(seen.none.contains(cut), "length {len}");
+        }
+        assert_eq!(seen.none.len(), 7);
+        for len in 0..=6 {
+            let padded: Vec<u32> = work[3..3 + len].iter().copied().chain([0]).collect();
+            assert!(!seen.none.contains(&padded[..]), "length {len} and a zero");
+        }
+    }
+
     #[test]
     fn implies_and_disjoint_match_bdd_operations() {
         let mut b = Bools::new();
@@ -2426,5 +2653,53 @@ mod tests {
                 assert_eq!(b.given(f, known), want, "given wrapper({f:?}, {known:?})");
             }
         }
+    }
+
+    /// The bounded `ite` keeps the operand canonicalisation the specialised `and`, `or`
+    /// and `not` share their memo keys with: every form gives the same node, before and
+    /// after a bounded call that ran out of nodes, and that call leaves the table usable.
+    #[test]
+    fn bounded_ite_agrees_with_and_or_not_and_gives_up_cleanly() {
+        let mut b = Bools::new();
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut pool = vec![Bool::FALSE, Bool::TRUE];
+        for i in 0..8u32 {
+            pool.push(b.atom(Atom::Uniform(Value(i)), i as usize));
+        }
+        let check = |b: &mut Bools, x: Bool, y: Bool| {
+            let and = b.and(x, y);
+            assert_eq!(b.ite(x, y, Bool::FALSE), and, "ite(x, y, 0) == and");
+            assert_eq!(b.ite(y, x, Bool::FALSE), and, "ite(y, x, 0) == and");
+            assert_eq!(b.ite(x, x, y), b.or(x, y), "ite(x, x, y) == or (f == g)");
+            assert_eq!(b.ite(x, y, x), and, "ite(x, y, x) == and (f == h)");
+            let or = b.or(x, y);
+            assert_eq!(b.ite(y, Bool::TRUE, x), or, "ite(y, 1, x) == or");
+            assert_eq!(b.ite(x, Bool::FALSE, Bool::TRUE), b.not(x), "ite(x, 0, 1) == not");
+        };
+        for _ in 0..80 {
+            let pick = |s: &mut u64, pool: &[Bool]| pool[next(s) as usize % pool.len()];
+            let (x, y, z) = (pick(&mut state, &pool), pick(&mut state, &pool), pick(&mut state, &pool));
+            check(&mut b, x, y);
+            // A call with no room for one more node either finds its result made already
+            // or gives up, never poisoning the table.
+            let room = b.nodes.len();
+            match b.ite_bounded(x, y, z, room) {
+                Some(r) => assert_eq!(r, b.ite(x, y, z), "a result made within the budget is ite's"),
+                None => assert!(!b.overflowed(), "a call out of budget must not mark the table full"),
+            }
+            assert_eq!(b.nodes.len(), room, "a call with no room must make no node");
+            let r = b.ite(x, y, z);
+            pool.push(r);
+            check(&mut b, r, x);
+        }
+    }
+
+    #[test]
+    fn without_live_quads_restores_its_thread_local_flag_after_unwind() {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            without_live_quads(|| panic!("without live quads"));
+        }));
+        assert!(result.is_err());
+        assert!(LIVE_QUADS.get());
     }
 }

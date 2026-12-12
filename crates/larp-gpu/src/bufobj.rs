@@ -923,10 +923,21 @@ pub(crate) fn opened() -> u64 {
 /// A write lock on `object` closes (`tex_unlock` at entry): whether one
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {
-    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    let seen = object.open.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
     object.events.fetch_add(1, Relaxed);
     if !seen {
         add(CLOSES_UNSEEN, 1);
+    }
+    seen
+}
+
+/// Closes a write lock that was opened on `object` before it left the class.
+/// Returns `true` if an open lock count was decremented, or `false` if none
+/// was open (so the unlock belongs to a lock opened after the object left).
+pub(crate) fn lock_closing_left(object: &Object) -> bool {
+    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    if seen {
+        object.events.fetch_add(1, Relaxed);
     }
     seen
 }

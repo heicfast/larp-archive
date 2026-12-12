@@ -4,6 +4,9 @@
 # temporary folder: no Steam, Proton or GPU needed.
 #
 # Run: linux/tests/proton-selection.sh   (exit status 0 when every case passes)
+#
+# Each case runs in a subshell on purpose, so its exports stay inside it.
+# shellcheck disable=SC2030,SC2031
 set -euo pipefail
 
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -87,6 +90,8 @@ pick() {
     fi
     local kv
     for kv in "$@"; do
+      # kv is a VAR=VAL pair: export it as given.
+      # shellcheck disable=SC2163
       export "$kv"
     done
     # shellcheck source=/dev/null
@@ -264,6 +269,8 @@ detect_gpu_env() {
     unset LARP_LINUX_GPU
     local kv
     for kv in "$@"; do
+      # kv is a VAR=VAL pair: export it as given.
+      # shellcheck disable=SC2163
       export "$kv"
     done
     # shellcheck source=/dev/null
@@ -281,6 +288,8 @@ using_radv_env() {
     unset LARP_LINUX_GPU AMD_VULKAN_ICD VK_DRIVER_FILES VK_ICD_FILENAMES
     local kv
     for kv in "$@"; do
+      # kv is a VAR=VAL pair: export it as given.
+      # shellcheck disable=SC2163
       export "$kv"
     done
     # shellcheck source=/dev/null

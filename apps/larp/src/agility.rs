@@ -37,10 +37,12 @@ pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
 ///   (asking for 620 of a 1.618 or 1.614 file makes Windows refuse
 ///   Direct3D 12 altogether, 0x887E0003).
 pub fn choose() {
-    let off = std::env::var("LARP_AGILITY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
+    let os = std::env::var("LARP_AGILITY").is_ok_and(|v| {
+        larp_core::switch::match_word(&v, &["0", "off", "system"]).is_some()
+    });
     let core = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")));
     let bytes = core.as_ref().and_then(|c| std::fs::read(c).ok());
-    let (version, why) = match (off, bytes.as_deref().map(agility_version)) {
+    let (version, why) = match (os, bytes.as_deref().map(agility_version)) {
         (true, _) => (os_runtime(), "LARP_AGILITY=0"),
         (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside larp.exe"),
         (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
@@ -53,12 +55,23 @@ pub fn choose() {
 
 /// The Agility SDK version of a `D3D12Core.dll` (its file version is
 /// `1.<sdk>.<patch>.0`, e.g. 1.620.2.0): from its `VS_FIXEDFILEINFO`.
+///
+/// The signature (`0xFEEF04BD`) is a common byte pattern, so any occurrence
+/// can be some other data that happens to hold it; the version of the first
+/// occurrence that holds a plausible `VS_FIXEDFILEINFO` is read, not the one
+/// of the first hit. (Asking Windows for the version of a file that is not
+/// that version makes it refuse Direct3D 12, 0x887E0003.)
 fn agility_version(dll: &[u8]) -> Option<u32> {
     let signature = 0xFEEF_04BD_u32.to_le_bytes();
-    let at = dll.windows(4).position(|w| w == signature)?;
-    let most = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
-    let (major, minor) = (most >> 16, most & 0xffff);
-    (major == 1 && minor >= 600).then_some(minor)
+    dll.windows(4)
+        .enumerate()
+        .filter(|(_, w)| *w == signature)
+        .filter_map(|(at, _)| {
+            let most = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
+            let (major, minor) = (most >> 16, most & 0xffff);
+            (major == 1 && minor >= 600).then_some(minor)
+        })
+        .next()
 }
 
 /// The version Windows' own runtime exports (System32's `D3D12Core.dll`);
@@ -82,68 +95,86 @@ fn os_runtime() -> u32 {
 /// and a target inside the export directory is a forwarder name, not the
 /// export's address.
 fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
-    let u16_at = |at: usize| Some(u16::from_le_bytes(dll.get(at..at + 2)?.try_into().ok()?));
-    let u32_at = |at: usize| Some(u32::from_le_bytes(dll.get(at..at + 4)?.try_into().ok()?));
-    let pe = u32_at(0x3c)? as usize;
-    (dll.get(pe..pe + 4)? == b"PE\0\0").then_some(())?;
-    let sections = usize::from(u16_at(pe + 6)?);
-    let optional = pe + 24;
+    let u16_in = |bytes: &[u8], at: usize| Some(u16::from_le_bytes(bytes.get(at..at.checked_add(2)?)?.try_into().ok()?));
+    let u32_in = |bytes: &[u8], at: usize| Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?));
+    let pe = u32_in(dll, 0x3c)? as usize;
+    (dll.get(pe..pe.checked_add(4)?)? == b"PE\0\0").then_some(())?;
+    let sections = usize::from(u16_in(dll, pe.checked_add(6)?)?);
+    let optional = pe.checked_add(24)?;
     // PE32+ only: the export directory is the first of its data directories.
-    (u16_at(optional)? == 0x20b).then_some(())?;
+    (u16_in(dll, optional)? == 0x20b).then_some(())?;
     // An optional header too short to hold the count of directories and the
     // first one (108 and 112) ends before them: the bytes after it are the
     // section table's, so nothing there names a directory.
-    let header = usize::from(u16_at(pe + 20)?);
+    let header = usize::from(u16_in(dll, pe.checked_add(20)?)?);
     let table = optional.checked_add(header)?;
     (header >= 120).then_some(())?;
     // No data directory is named (the field is padding, or holds none).
-    (u32_at(optional + 108)? >= 1).then_some(())?;
-    let (exports_rva, exports_size) = (u32_at(optional + 112)?, u32_at(optional + 116)?);
+    (u32_in(dll, optional.checked_add(108)?)? >= 1).then_some(())?;
+    let (exports_rva, exports_size) =
+        (u32_in(dll, optional.checked_add(112)?)?, u32_in(dll, optional.checked_add(116)?)?);
     // A zero (or empty) directory exports nothing.
     (exports_rva != 0 && exports_size != 0).then_some(())?;
-    let offset = |rva: u32| -> Option<usize> {
+    let sections = sections.min(dll.len().saturating_sub(table) / 40);
+    // Maps `rva` to the remaining file-backed bytes of its section.
+    // Raw padding beyond a nonzero VirtualSize is not mapped into memory, and
+    // virtual bytes past SizeOfRawData are zero-filled (absent from the file),
+    // so bounding each lookup to the section's backed span stops an RVA or
+    // multi-byte read from spilling into an adjacent section.
+    let slice_at = |rva: u32| -> Option<&[u8]> {
         (0..sections).find_map(|i| {
             let s = table + i * 40;
-            let (size, va, raw_size, raw) = (u32_at(s + 8)?, u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
-            // A corrupt or hostile header can hold an `va` near `u32::MAX`
+            let (size, va, raw_size, raw) = (
+                u32_in(dll, s + 8)?,
+                u32_in(dll, s + 12)?,
+                u32_in(dll, s + 16)?,
+                u32_in(dll, s + 20)?,
+            );
+            // A corrupt or hostile header can hold a `va` near `u32::MAX`
             // whose end wraps; checked arithmetic treats that as no match.
-            // The offset `rva - va + raw` can overflow the same way.
-            let end = va.checked_add(size.max(raw_size))?;
-            if va <= rva && rva < end {
-                return (rva - va).checked_add(raw).map(|off| off as usize);
+            let _ = va.checked_add(size.max(raw_size))?;
+            let backed = if size != 0 { size.min(raw_size) } else { raw_size };
+            let delta = rva.checked_sub(va)?;
+            if delta >= backed {
+                return None;
             }
-            None
+            let start = usize::try_from(raw.checked_add(delta)?).ok()?;
+            let len = usize::try_from(backed - delta).ok()?;
+            dll.get(start..start.checked_add(len)?)
         })
     };
-    let exports = offset(exports_rva)?;
+    let exports = slice_at(exports_rva)?;
+    exports.get(..40)?;
     // NumberOfFunctions, NumberOfNames, AddressOfFunctions, AddressOfNames,
     // AddressOfNameOrdinals (at 20, 24, 28, 32 and 36).
-    let functions = u32_at(exports + 20)? as usize;
+    let functions = u32_in(exports, 20)? as usize;
     // Names may alias the same function, so NumberOfNames can exceed
-    // NumberOfFunctions. Each table read below is bounded by its mapped
-    // file range; the ordinal check bounds the selected function slot.
-    let count = u32_at(exports + 24)? as usize;
-    let functions_at = offset(u32_at(exports + 28)?)?;
-    let names_at = offset(u32_at(exports + 32)?)?;
-    let ordinals_at = offset(u32_at(exports + 36)?)?;
+    // NumberOfFunctions. Bound the walk by the mapped name and ordinal tables
+    // so a hostile count cannot spin past the table when the export is absent;
+    // the ordinal check bounds the selected function slot.
+    let raw_count = u32_in(exports, 24)? as usize;
+    let functions_table = slice_at(u32_in(exports, 28)?)?;
+    let names_table = slice_at(u32_in(exports, 32)?)?;
+    let ordinals_table = slice_at(u32_in(exports, 36)?)?;
+    let count = raw_count.min(names_table.len() / 4).min(ordinals_table.len() / 2);
     // The directory's own bytes hold forwarder names (`KERNEL32.Sleep`), so
     // a target that lands inside them is a forwarder, not the export.
     let forwarders = exports_rva.checked_add(exports_size)?;
     let forwarded = |rva: u32| (exports_rva..forwarders).contains(&rva);
     (0..count).find_map(|i| {
-        let name = offset(u32_at(names_at.checked_add(4 * i)?)?)?;
-        if dll.get(name..name + 16)? != b"D3D12SDKVersion\0" {
+        let name = slice_at(u32_in(names_table, 4 * i)?)?;
+        if name.get(..16)? != b"D3D12SDKVersion\0" {
             return None;
         }
-        let ordinal = usize::from(u16_at(ordinals_at.checked_add(2 * i)?)?);
+        let ordinal = usize::from(u16_in(ordinals_table, 2 * i)?);
         if ordinal >= functions {
             return None;
         }
-        let target = u32_at(functions_at.checked_add(4 * ordinal)?)?;
+        let target = u32_in(functions_table, ordinal.checked_mul(4)?)?;
         if forwarded(target) {
             return None;
         }
-        u32_at(offset(target)?)
+        u32_in(slice_at(target)?, 0)
     })
 }
 
@@ -173,6 +204,27 @@ mod tests {
     }
 
     #[test]
+    fn agility_off_words_are_case_insensitive() {
+        for value in [
+            "0", "off", "OFF", "Off", "oFf", " off ", "system", "SYSTEM", "System",
+            "sYsTeM", " SYSTEM ",
+        ] {
+            assert!(
+                larp_core::switch::match_word(value, &["0", "off", "system"]).is_some(),
+                "{value:?} should choose Windows' own runtime"
+            );
+        }
+        // Only `0`, `off` and `system` choose it, as this reader has always
+        // taken them; `false` and `no` keep the bundled Agility SDK.
+        for value in ["", "1", "on", "true", "false", "FALSE", "no", "NO", "systems"] {
+            assert!(
+                larp_core::switch::match_word(value, &["0", "off", "system"]).is_none(),
+                "{value:?} should keep the bundled Agility SDK"
+            );
+        }
+    }
+
+    #[test]
     fn agility_runtimes_are_read_by_their_file_version() {
         assert_eq!(agility_version(&fixed(1, 620)), Some(620));
         assert_eq!(agility_version(&fixed(1, 614)), Some(614));
@@ -182,6 +234,35 @@ mod tests {
     fn a_system_file_version_is_no_agility_runtime() {
         assert_eq!(agility_version(&fixed(10, 0)), None);
         assert_eq!(agility_version(b"no version here"), None);
+    }
+
+    /// A file whose first occurrence of the signature pattern is some other
+    /// data that happens to hold it: the pattern at offset 0, then bytes
+    /// holding a file version of another product (`major`/`minor` at +8 from
+    /// it, as `fixed` would hold them), then the real version resource.
+    fn spurious_signature_then_fixed(major: u32, minor: u32) -> Vec<u8> {
+        let mut bytes = 0xFEEF_04BD_u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&[0u8; 4]);
+        bytes.extend_from_slice(&((major << 16) | minor).to_le_bytes());
+        bytes.extend_from_slice(&fixed(1, 620));
+        bytes
+    }
+
+    #[test]
+    fn the_first_signature_that_is_no_agility_version_is_passed_over() {
+        // A hit whose bytes read as the file version of another product (1.10)
+        // is no Agility runtime, and must not end the search: the version
+        // resource that follows is the one Windows must be asked for. Asking
+        // it for the version of a file that is not that version makes Windows
+        // refuse Direct3D 12 (0x887E0003).
+        assert_eq!(
+            agility_version(&spurious_signature_then_fixed(10, 0)),
+            Some(620)
+        );
+
+        // A hit of the same kind with no version resource after it is still no
+        // Agility runtime, as before.
+        assert_eq!(agility_version(&spurious_signature_then_fixed(10, 0)[..12]), None);
     }
 
     #[test]
@@ -333,5 +414,79 @@ mod tests {
         let dll = synthetic_pe(0x1000, 0x60);
         let inside = 0x1000u32 + 8; // the directory's TimeDateStamp field
         assert_eq!(exported_sdk_version(&with(&dll, 0x200 + 0x28, &inside.to_le_bytes())), None);
+    }
+
+    #[test]
+    fn an_inflated_name_count_without_the_export_stops_at_the_table_end() {
+        // Pre-fix, `(0..u32::MAX).find_map(...)` walked all 4,294,967,295
+        // iterations whenever `D3D12SDKVersion` was absent.
+        let mut dll = synthetic_pe(0x1000, 0x60);
+        dll[0x200 + 24..0x200 + 28].copy_from_slice(&u32::MAX.to_le_bytes());
+        dll[0x200 + 0x32..0x200 + 0x42].copy_from_slice(b"OtherExportName\0");
+        assert_eq!(exported_sdk_version(&dll), None);
+    }
+
+    #[test]
+    fn a_target_in_a_sections_unbacked_virtual_tail_does_not_read_the_next_section() {
+        // Section 0 has VirtualSize (0x100) > SizeOfRawData (0x60), followed on
+        // disk by section 1 at file offset 0x260 holding `620u32`. An export
+        // target at `va + 0x60` lies in section 0's zero-filled BSS tail and
+        // must not map onto section 1's raw bytes.
+        let mut dll = synthetic_pe(0x1000, 0x60);
+        let table = 0x80 + 24 + 120;
+        dll[0x80 + 6..0x80 + 8].copy_from_slice(&2u16.to_le_bytes()); // NumberOfSections
+        dll[table + 8..table + 12].copy_from_slice(&0x100u32.to_le_bytes()); // sec 0 VirtualSize
+        // Second section header at `table + 40`: va=0x2000, size=0x40, raw_size=0x40, raw=0x260.
+        let sec1 = table + 40;
+        dll[sec1 + 8..sec1 + 12].copy_from_slice(&0x40u32.to_le_bytes());
+        dll[sec1 + 12..sec1 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        dll[sec1 + 16..sec1 + 20].copy_from_slice(&0x40u32.to_le_bytes());
+        dll[sec1 + 20..sec1 + 24].copy_from_slice(&0x260u32.to_le_bytes());
+        let mut sec1_bytes = vec![0u8; 0x40];
+        sec1_bytes[0..4].copy_from_slice(&620u32.to_le_bytes());
+        dll.extend_from_slice(&sec1_bytes);
+        // Point function 0 into section 0's unbacked virtual tail (0x1060).
+        dll[0x200 + 0x28..0x200 + 0x2c].copy_from_slice(&0x1060u32.to_le_bytes());
+        assert_eq!(exported_sdk_version(&dll), None);
+    }
+
+    #[test]
+    fn a_target_straddling_section_end_does_not_read_the_next_section() {
+        // A 4-byte value starting 2 bytes before the end of section 0 must not
+        // combine its trailing 2 bytes with the first 2 bytes of section 1.
+        let mut dll = synthetic_pe(0x1000, 0x60);
+        let table = 0x80 + 24 + 120;
+        dll[0x80 + 6..0x80 + 8].copy_from_slice(&2u16.to_le_bytes());
+        let sec1 = table + 40;
+        dll[sec1 + 8..sec1 + 12].copy_from_slice(&0x40u32.to_le_bytes());
+        dll[sec1 + 12..sec1 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        dll[sec1 + 16..sec1 + 20].copy_from_slice(&0x40u32.to_le_bytes());
+        dll[sec1 + 20..sec1 + 24].copy_from_slice(&0x260u32.to_le_bytes());
+        let val = 620u32.to_le_bytes();
+        dll[0x25e..0x260].copy_from_slice(&val[0..2]);
+        let mut sec1_bytes = vec![0u8; 0x40];
+        sec1_bytes[0..2].copy_from_slice(&val[2..4]);
+        dll.extend_from_slice(&sec1_bytes);
+        dll[0x200 + 0x28..0x200 + 0x2c].copy_from_slice(&0x105eu32.to_le_bytes());
+        assert_eq!(exported_sdk_version(&dll), None);
+    }
+
+    #[test]
+    fn raw_padding_and_zero_virtual_size_sections_follow_pe_bounds() {
+        let table = 0x80 + 24 + 120;
+        // VirtualSize == 0 falls back to SizeOfRawData.
+        let zero_vsize = with(&synthetic_pe(0x1000, 0x60), table + 8, &0u32.to_le_bytes());
+        assert_eq!(exported_sdk_version(&zero_vsize), Some(620));
+
+        // SizeOfRawData > VirtualSize (file alignment padding, as in real
+        // Windows DLLs): exports inside VirtualSize work, while targets in the
+        // raw padding past VirtualSize are refused.
+        let mut padded = synthetic_pe(0x1000, 0x60);
+        padded.resize(0x200 + 0x200, 0);
+        padded[table + 16..table + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        assert_eq!(exported_sdk_version(&padded), Some(620));
+        padded[0x260..0x264].copy_from_slice(&620u32.to_le_bytes());
+        padded[0x200 + 0x28..0x200 + 0x2c].copy_from_slice(&0x1060u32.to_le_bytes());
+        assert_eq!(exported_sdk_version(&padded), None);
     }
 }
