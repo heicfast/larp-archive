@@ -2444,10 +2444,43 @@ pub(crate) fn submitting_now() -> String {
     )
 }
 
+type Trail = std::collections::VecDeque<(u64, u32, String)>;
+
+fn try_trail_snapshot(trail: &std::sync::Mutex<Trail>) -> Option<Trail> {
+    match trail.try_lock() {
+        Ok(trail) => Some(trail.clone()),
+        Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner().clone()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+#[cfg(test)]
+mod stall_trail_tests {
+    use super::try_trail_snapshot;
+
+    #[test]
+    fn stall_trail_snapshot_does_not_wait_when_busy() {
+        let trail = std::sync::Mutex::new(std::collections::VecDeque::new());
+        let held = trail.lock().unwrap();
+        assert!(try_trail_snapshot(&trail).is_none());
+        drop(held);
+        assert!(try_trail_snapshot(&trail).is_some());
+    }
+}
+
 /// What was going on when the host device went: whether a submission was
 /// on the card, the pipeline creations running,
 /// and the trail.
 pub(crate) fn removal_context() -> String {
+    removal_context_with_trail(true)
+}
+
+/// The stall observer must not wait on the submission thread just to write its report.
+pub(crate) fn stall_context() -> String {
+    removal_context_with_trail(false)
+}
+
+fn removal_context_with_trail(allow_blocking: bool) -> String {
     use std::fmt::Write;
     let now = now_us();
     let ms = |at: u64| now.saturating_sub(at) as f64 / 1000.0;
@@ -2470,17 +2503,29 @@ pub(crate) fn removal_context() -> String {
         "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; retirement requests since startup {} immediate and {} deferred; retirement entries queued for numbered submissions now {}; submissions started {} finished {}",
         SUBMITTING[1].load(Ordering::Relaxed),
         ms(SUBMITTING[2].load(Ordering::Relaxed)),
-        crate::pipeline::removal_note(),
+        if allow_blocking {
+            crate::pipeline::removal_note()
+        } else {
+            crate::pipeline::stall_note()
+        },
         RETIREMENTS[0].load(Ordering::Relaxed),
         RETIREMENTS[1].load(Ordering::Relaxed),
         RETIRED_QUEUED.load(Ordering::Relaxed),
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
-    let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = write!(text, "; the last {} things done, newest last:", trail.len());
-    for (at, thread, what) in trail.iter() {
-        let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
+    let trail = if allow_blocking {
+        Some(TRAIL.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    } else {
+        try_trail_snapshot(&TRAIL)
+    };
+    if let Some(trail) = trail.as_ref() {
+        let _ = write!(text, "; the last {} things done, newest last:", trail.len());
+        for (at, thread, what) in trail.iter() {
+            let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
+        }
+    } else {
+        text.push_str("; trail busy, snapshot skipped");
     }
     text
 }

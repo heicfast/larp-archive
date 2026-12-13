@@ -453,11 +453,12 @@ impl Drop for Call {
 
 /// For the report when the host device is removed: the pipeline creations
 /// running at that moment.
-pub(crate) fn removal_note() -> String {
+type Calls = Vec<(u32, &'static str, String, u64)>;
+
+fn note(calls: &[(u32, &'static str, String, u64)]) -> String {
     use std::fmt::Write;
     let now = crate::host::now_us();
     let mut text = String::from("pipelines: ");
-    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
     if calls.is_empty() {
         text.push_str("no creation running");
     }
@@ -470,6 +471,44 @@ pub(crate) fn removal_note() -> String {
         );
     }
     text
+}
+
+fn stall_note_from(calls: &Mutex<Calls>) -> String {
+    match calls.try_lock() {
+        Ok(calls) => note(&calls),
+        Err(std::sync::TryLockError::Poisoned(error)) => note(&error.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            "pipelines: creation list locked, snapshot skipped".to_owned()
+        }
+    }
+}
+
+pub(crate) fn removal_note() -> String {
+    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    note(&calls)
+}
+
+/// The stall observer must not wait for a pipeline creation to release its list lock.
+pub(crate) fn stall_note() -> String {
+    stall_note_from(&CALLS)
+}
+
+#[cfg(test)]
+mod stall_note_tests {
+    use super::stall_note_from;
+    use std::sync::Mutex;
+
+    #[test]
+    fn stall_pipeline_note_does_not_wait_when_busy() {
+        let calls = Mutex::new(Vec::new());
+        let held = calls.lock().unwrap();
+        assert_eq!(
+            stall_note_from(&calls),
+            "pipelines: creation list locked, snapshot skipped"
+        );
+        drop(held);
+        assert_eq!(stall_note_from(&calls), "pipelines: no creation running");
+    }
 }
 
 /// A pipeline's name on disk: the hash of what its host

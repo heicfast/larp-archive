@@ -1058,6 +1058,11 @@ pub(crate) fn removal_note() -> String {
     blobs::removal_note()
 }
 
+/// The pipelines' part of a stall report; never waits for the creation list lock.
+pub(crate) fn stall_note() -> String {
+    blobs::stall_note()
+}
+
 /// `dump` prints every thread's stack (`larp_loader::dump_stacks`); the
 /// stall observer calls it once a run, at its second report of a stall
 /// (`crate::stall`).
