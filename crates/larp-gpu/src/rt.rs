@@ -4370,28 +4370,33 @@ fn decoded_indices(triangles: u32) -> u64 {
 /// indices (R16_UINT, what the title's prebuilds are told; an index is one of the buffer's
 /// 16-bit values), in triangle order, one pair of triangles a thread: the pair's six indices are
 /// three whole dwords at 12 bytes a pair, so no two threads write one dword (a store to a
-/// `RWByteAddressBuffer` is of dwords). The last pair of an odd count has a second triangle of
+/// `RWStructuredBuffer<uint>` is of dwords). The last pair of an odd count has a second triangle of
 /// 0 0 0, past the build's index count. At `bias` bytes into t0: a 12-byte header (dword 0 bits
 /// 16:0 the block records, dword 1 the triangle dwords), the 16-byte block records, a dword per
 /// triangle (corners in bits 6:0, 13:7, 20:14, block in 31:21), then the 16-bit indices; a
 /// block's base in indices is its record's dword 0 bit 14 << 16 | dword 1 bits 15:0. A triangle
 /// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
 /// stride bit 15).
+///
+/// Uses `StructuredBuffer<uint>`/`RWStructuredBuffer<uint>` (like `COPY`, `indirect.rs`, and
+/// `host.rs`) so Wine's builtin `d3dcompiler_47.dll` (vkd3d-shader) can compile all RT helper
+/// passes without requiring a native Microsoft `d3dcompiler_47.dll` override.
 const DECODE: &str = r"
 cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint vertex_count; uint ib_bytes; };
-ByteAddressBuffer ib : register(t0);
-RWByteAddressBuffer outb : register(u0);
+StructuredBuffer<uint> ib : register(t0);
+RWStructuredBuffer<uint> outb : register(u0);
 uint u16at(uint o) {
     uint a = bias + o;
-    uint w = ib.Load(a & ~3u);
+    uint w = ib[a >> 2u];
     return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
 }
 uint3 corners(uint t, uint first, uint words, uint blocks, uint at) {
     if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
-    uint tri = ib.Load(bias + first + 4u * t);
+    uint tri = ib[(bias + first + 4u * t) >> 2u];
     uint id = tri >> 21;
     if (id >= blocks) return uint3(0u, 0u, 0u);
-    uint2 rec = ib.Load2(bias + 12u + 16u * id);
+    uint rw = (bias + 12u + 16u * id) >> 2u;
+    uint2 rec = uint2(ib[rw], ib[rw + 1u]);
     uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
     uint c0 = tri & 0x7Fu;
     uint c1 = (tri >> 7) & 0x7Fu;
@@ -4411,17 +4416,23 @@ uint3 corners(uint t, uint first, uint words, uint blocks, uint at) {
 void main(uint3 id : SV_DispatchThreadID) {
     uint p = id.x;
     if (2u * p >= triangles) return;
-    uint blocks = ib.Load(bias) & 0x1FFFFu;
-    uint words = ib.Load(bias + 4u);
+    uint bw = bias >> 2u;
+    uint blocks = ib[bw] & 0x1FFFFu;
+    uint words = ib[bw + 1u];
     uint first = 12u + 16u * blocks;
+    uint ow = 3u * p;
     if (vertex_count == 0u || first > ib_bytes || words > ((ib_bytes - first) >> 2)) {
-        outb.Store3(12u * p, uint3(0u, 0u, 0u));
+        outb[ow] = 0u;
+        outb[ow + 1u] = 0u;
+        outb[ow + 2u] = 0u;
         return;
     }
     uint at = first + 4u * words;
     uint3 a = corners(2u * p, first, words, blocks, at);
     uint3 b = corners(2u * p + 1u, first, words, blocks, at);
-    outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
+    outb[ow] = a.x | (a.y << 16);
+    outb[ow + 1u] = a.z | (b.x << 16);
+    outb[ow + 2u] = b.y | (b.z << 16);
 }
 ";
 
@@ -4452,16 +4463,19 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
 const POSITIONS: &str = r"
 cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
-ByteAddressBuffer vb : register(t0);
-RWByteAddressBuffer outb : register(u0);
+StructuredBuffer<uint> vb : register(t0);
+RWStructuredBuffer<uint> outb : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint v = id.x;
     if (v >= vertices) return;
-    uint4 head = vb.Load4(bias);
+    uint hw = bias >> 2u;
+    uint4 head = uint4(vb[hw], vb[hw + 1u], vb[hw + 2u], vb[hw + 3u]);
     float3 offset = asfloat(head.xyz);
-    float3 scale = asfloat(vb.Load3(bias + 16u));
-    uint2 d = vb.Load2(bias + 32u + stride * v);
+    uint sw = (bias + 16u) >> 2u;
+    float3 scale = asfloat(uint3(vb[sw], vb[sw + 1u], vb[sw + 2u]));
+    uint dw = (bias + 32u + stride * v) >> 2u;
+    uint2 d = uint2(vb[dw], vb[dw + 1u]);
     float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
     float3 p = q * scale + offset;
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
@@ -4471,7 +4485,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
         u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
     }
-    outb.Store3(12u * v, u);
+    uint ow = 3u * v;
+    outb[ow] = u.x;
+    outb[ow + 1u] = u.y;
+    outb[ow + 2u] = u.z;
 }
 ";
 
@@ -4486,22 +4503,22 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
 const INSTANCES: &str = r"
 cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
-ByteAddressBuffer src : register(t0);
-ByteAddressBuffer table : register(t1);
-RWByteAddressBuffer outb : register(u0);
-RWByteAddressBuffer misses : register(u1);
-ByteAddressBuffer copies : register(t2);
-RWByteAddressBuffer arrayb : register(u2);
+StructuredBuffer<uint> src : register(t0);
+StructuredBuffer<uint> table : register(t1);
+RWStructuredBuffer<uint> outb : register(u0);
+RWStructuredBuffer<uint> misses : register(u1);
+StructuredBuffer<uint> copies : register(t2);
+RWStructuredBuffer<uint> arrayb : register(u2);
 bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint i = id.x;
     if (i >= count) return;
-    uint at = bias + 64u * i;
-    uint4 d0 = src.Load4(at);
-    uint4 d1 = src.Load4(at + 16u);
-    uint4 d2 = src.Load4(at + 32u);
-    uint4 d3 = src.Load4(at + 48u);
+    uint sw = (bias + 64u * i) >> 2u;
+    uint4 d0 = uint4(src[sw], src[sw + 1u], src[sw + 2u], src[sw + 3u]);
+    uint4 d1 = uint4(src[sw + 4u], src[sw + 5u], src[sw + 6u], src[sw + 7u]);
+    uint4 d2 = uint4(src[sw + 8u], src[sw + 9u], src[sw + 10u], src[sw + 11u]);
+    uint4 d3 = uint4(src[sw + 12u], src[sw + 13u], src[sw + 14u], src[sw + 15u]);
     // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
     d3.y &= 0x0FFFFFFFu;
     uint2 blas = d3.zw;
@@ -4511,28 +4528,32 @@ void main(uint3 id : SV_DispatchThreadID) {
         uint hi = entries;
         while (lo < hi) {
             uint mid = (lo + hi) / 2u;
-            if (before(table.Load2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
+            uint tw = 4u * mid;
+            if (before(uint2(table[tw], table[tw + 1u]), blas)) lo = mid + 1u; else hi = mid;
         }
         bool found = false;
         if (lo < entries) {
-            uint2 k = table.Load2(16u * lo);
+            uint tw = 4u * lo;
+            uint2 k = uint2(table[tw], table[tw + 1u]);
             found = k.x == blas.x && k.y == blas.y;
         }
         if (found) {
-            d3.zw = table.Load2(16u * lo + 8u);
-            copy = copies.Load(4u * lo);
+            uint tw = 4u * lo;
+            d3.zw = uint2(table[tw + 2u], table[tw + 3u]);
+            copy = copies[lo];
         } else {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
             uint was;
-            misses.InterlockedAdd(0, 1u, was);
+            InterlockedAdd(misses[0], 1u, was);
         }
     }
-    outb.Store4(64u * i, d0);
-    outb.Store4(64u * i + 16u, d1);
-    outb.Store4(64u * i + 32u, d2);
-    outb.Store4(64u * i + 48u, d3);
-    arrayb.Store(4u * i, copy);
+    uint ow = 16u * i;
+    outb[ow] = d0.x; outb[ow + 1u] = d0.y; outb[ow + 2u] = d0.z; outb[ow + 3u] = d0.w;
+    outb[ow + 4u] = d1.x; outb[ow + 5u] = d1.y; outb[ow + 6u] = d1.z; outb[ow + 7u] = d1.w;
+    outb[ow + 8u] = d2.x; outb[ow + 9u] = d2.y; outb[ow + 10u] = d2.z; outb[ow + 11u] = d2.w;
+    outb[ow + 12u] = d3.x; outb[ow + 13u] = d3.y; outb[ow + 14u] = d3.z; outb[ow + 15u] = d3.w;
+    arrayb[i] = copy;
 }
 ";
 
@@ -4552,19 +4573,22 @@ cbuffer C : register(b0) {
     uint index_size; uint ibias; uint transform; uint tbias;
     uint threads; uint unused0; uint unused1; uint unused2;
 };
-ByteAddressBuffer vb : register(t0);
-ByteAddressBuffer ib : register(t1);
-ByteAddressBuffer tf : register(t2);
-RWByteAddressBuffer outb : register(u0);
-uint byte_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }
-uint half_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu; }
+StructuredBuffer<uint> vb : register(t0);
+StructuredBuffer<uint> ib : register(t1);
+StructuredBuffer<uint> tf : register(t2);
+RWStructuredBuffer<uint> outb : register(u0);
+uint byte_at(uint a) { return (vb[a >> 2u] >> ((a & 3u) * 8u)) & 0xFFu; }
+uint half_at(uint a) { return (vb[a >> 2u] >> ((a & 2u) * 8u)) & 0xFFFFu; }
 float unorm16(uint h) { return float(h) / 65535.0; }
 float snorm16(uint h) { return max(float(asint(h << 16u) >> 16) / 32767.0, -1.0); }
 float unorm8(uint b) { return float(b) / 255.0; }
 float snorm8(uint b) { return max(float(asint(b << 24u) >> 24) / 127.0, -1.0); }
 float3 vertex(uint v) {
     uint a = vbias + stride * min(v, vertices - 1u);
-    if (format == 6u) return asfloat(vb.Load3(a));
+    if (format == 6u) {
+        uint w = a >> 2u;
+        return asfloat(uint3(vb[w], vb[w + 1u], vb[w + 2u]));
+    }
     if (format == 10u) return f16tof32(uint3(half_at(a), half_at(a + 2u), half_at(a + 4u)));
     if (format == 34u) return float3(f16tof32(uint2(half_at(a), half_at(a + 2u))), 0.0);
     if (format == 13u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), snorm16(half_at(a + 4u)));
@@ -4572,7 +4596,7 @@ float3 vertex(uint v) {
     if (format == 11u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), unorm16(half_at(a + 4u)));
     if (format == 35u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), 0.0);
     if (format == 24u) {
-        uint w = vb.Load(a);
+        uint w = vb[a >> 2u];
         return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) / 1023.0;
     }
     if (format == 28u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), unorm8(byte_at(a + 2u)));
@@ -4585,9 +4609,9 @@ uint index_of(uint k) {
     if (index_size == 0u) return k;
     if (index_size == 2u) {
         uint a = ibias + 2u * k;
-        return (ib.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu;
+        return (ib[a >> 2u] >> ((a & 2u) * 8u)) & 0xFFFFu;
     }
-    return ib.Load(ibias + 4u * k);
+    return ib[(ibias + 4u * k) >> 2u];
 }
 float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
     if (transform == 0u) return p;
@@ -4596,27 +4620,31 @@ float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x == 0u) {
-        if (geometry == 0u) outb.Store(0u, geometries);
-        outb.Store(4u + 4u * geometry, first);
-        if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
+        if (geometry == 0u) outb[0u] = geometries;
+        outb[1u + geometry] = first;
+        if (geometry + 1u == geometries) outb[2u + geometry] = first + triangles;
     }
     float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
     if (transform != 0u && id.x < triangles) {
-        r0 = asfloat(tf.Load4(tbias));
-        r1 = asfloat(tf.Load4(tbias + 16u));
-        r2 = asfloat(tf.Load4(tbias + 32u));
+        uint tw = tbias >> 2u;
+        r0 = asfloat(uint4(tf[tw], tf[tw + 1u], tf[tw + 2u], tf[tw + 3u]));
+        r1 = asfloat(uint4(tf[tw + 4u], tf[tw + 5u], tf[tw + 6u], tf[tw + 7u]));
+        r2 = asfloat(uint4(tf[tw + 8u], tf[tw + 9u], tf[tw + 10u], tf[tw + 11u]));
     }
-    uint area = 4u * (geometries + 2u);
+    uint area = geometries + 2u;
     for (uint t = id.x; t < triangles; t += threads) {
         float3 p0 = placed(vertex(index_of(3u * t)), r0, r1, r2);
         float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
         float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
-        uint at = area + 36u * (first + t);
-        outb.Store3(at, asuint(p0));
-        outb.Store3(at + 12u, asuint(p1));
-        outb.Store3(at + 24u, asuint(p2));
+        uint ow = area + 9u * (first + t);
+        uint3 u0 = asuint(p0);
+        uint3 u1 = asuint(p1);
+        uint3 u2 = asuint(p2);
+        outb[ow] = u0.x; outb[ow + 1u] = u0.y; outb[ow + 2u] = u0.z;
+        outb[ow + 3u] = u1.x; outb[ow + 4u] = u1.y; outb[ow + 5u] = u1.z;
+        outb[ow + 6u] = u2.x; outb[ow + 7u] = u2.y; outb[ow + 8u] = u2.z;
     }
 }
 ";
@@ -5669,7 +5697,7 @@ pub(crate) fn report(frames: f64) {
 }
 
 #[cfg(test)]
-mod meshlet_bounds_tests {
+mod helper_shader_gpu_tests {
     #[test]
     fn decode_and_positions_shaders_compile() {
         use super::{D3DCompile, DECODE, ID3DBlob, PCSTR, POSITIONS, s};
@@ -5701,42 +5729,63 @@ mod meshlet_bounds_tests {
     }
 
     #[test]
-    fn decode_and_positions_enforce_bounds_and_nan_sanitize_on_gpu() {
-        use super::{DECODE, DECODE_ROOT, POSITIONS, POSITIONS_ROOT, Pass, pass};
+    fn rt_helper_shaders_dispatch_and_read_back_on_gpu() {
+        use super::{
+            COPY, COPY_ROOT, DECODE, DECODE_ROOT, INSTANCES, INSTANCES_ROOT, POSITIONS,
+            POSITIONS_ROOT, TRIANGLES, TRIANGLES_ROOT, Pass, pass,
+        };
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-        let Some(host) = crate::host::host() else {
-            eprintln!("skipped: no host GPU here");
-            return;
+        // Avoid host() here: it rejects lavapipe for missing mesh-shader features,
+        // while these compute-only helper kernels need only a D3D12 device.
+        let mut created: Option<ID3D12Device> = None;
+        let device_result = unsafe {
+            D3D12CreateDevice(
+                None,
+                windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0,
+                &mut created,
+            )
         };
-        let decode = pass(&host.device, "test decode", DECODE, &DECODE_ROOT)
+        if let Err(error) = device_result {
+            if std::env::var_os("REQUIRE_RT_HELPER_GPU_TEST").is_some() {
+                panic!("required D3D12 helper-test device unavailable: {error:?}");
+            }
+            eprintln!("skipped: no D3D12 device for helper shaders: {error:?}");
+            return;
+        }
+        let device = created.expect("D3D12CreateDevice returned no device");
+
+        let decode = pass(&device, "test decode", DECODE, &DECODE_ROOT)
             .expect("DECODE PSO");
-        let positions = pass(&host.device, "test positions", POSITIONS, &POSITIONS_ROOT)
+        let positions = pass(&device, "test positions", POSITIONS, &POSITIONS_ROOT)
             .expect("POSITIONS PSO");
+        let instances = pass(&device, "test instances", INSTANCES, &INSTANCES_ROOT)
+            .expect("INSTANCES PSO");
+        let triangles = pass(&device, "test triangles", TRIANGLES, &TRIANGLES_ROOT)
+            .expect("TRIANGLES PSO");
+        let copy = pass(&device, "test copy", COPY, &COPY_ROOT).expect("COPY PSO");
 
         let queue_desc = D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
         };
-        // SAFETY: standalone D3D12 objects created on the live host device for this test.
+        // SAFETY: standalone D3D12 objects created on the test device.
         let (queue, alloc, list, fence): (
             ID3D12CommandQueue,
             ID3D12CommandAllocator,
             ID3D12GraphicsCommandList,
             ID3D12Fence,
         ) = unsafe {
-            let q = host.device.CreateCommandQueue(&queue_desc).unwrap();
-            let a = host
-                .device
+            let q = device.CreateCommandQueue(&queue_desc).unwrap();
+            let a = device
                 .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
                 .unwrap();
-            let l: ID3D12GraphicsCommandList = host
-                .device
+            let l: ID3D12GraphicsCommandList = device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None)
                 .unwrap();
             l.Close().unwrap();
-            let f = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let f = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             (q, a, l, f)
         };
 
@@ -5760,7 +5809,7 @@ mod meshlet_bounds_tests {
             let mut out: Option<ID3D12Resource> = None;
             // SAFETY: valid buffer creation parameters.
             unsafe {
-                host.device
+                device
                     .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out)
                     .unwrap();
             }
@@ -5848,6 +5897,189 @@ mod meshlet_bounds_tests {
                 std::ptr::copy_nonoverlapping(rptr.cast::<u8>(), res.as_mut_ptr(), out_len);
                 readback.Unmap(0, None);
                 res
+            }
+        };
+
+        let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        };
+        // A separate command stream keeps the single-buffer and multi-buffer helpers isolated.
+        let (multi_queue, multi_alloc, multi_list, multi_fence): (
+            ID3D12CommandQueue,
+            ID3D12CommandAllocator,
+            ID3D12GraphicsCommandList,
+            ID3D12Fence,
+        ) = unsafe {
+            let q = device.CreateCommandQueue(&queue_desc).unwrap();
+            let a = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let l: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+            l.Close().unwrap();
+            let f = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            (q, a, l, f)
+        };
+        let mut multi_fence_val = 0u64;
+        let mut run_multi_pass = |p: &Pass,
+                                  inputs: &[&[u8]],
+                                  constants: &[u32],
+                                  output_initials: &[&[u8]],
+                                  groups: u32|
+         -> Vec<Vec<u8>> {
+            let input_sizes: Vec<u64> = inputs
+                .iter()
+                .map(|bytes| bytes.len().max(256) as u64)
+                .collect();
+            let output_sizes: Vec<u64> = output_initials
+                .iter()
+                .map(|bytes| bytes.len().max(256) as u64)
+                .collect();
+            let uploads: Vec<ID3D12Resource> = inputs
+                .iter()
+                .zip(&input_sizes)
+                .map(|(bytes, &size)| {
+                    let upload = make_buf(
+                        D3D12_HEAP_TYPE_UPLOAD,
+                        size,
+                        D3D12_RESOURCE_FLAG_NONE,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                    );
+                    // SAFETY: mapped upload memory covers the committed buffer.
+                    unsafe {
+                        let mut ptr = std::ptr::null_mut();
+                        upload.Map(0, None, Some(&mut ptr)).unwrap();
+                        std::ptr::write_bytes(ptr.cast::<u8>(), 0, size as usize);
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+                        upload.Unmap(0, None);
+                    }
+                    upload
+                })
+                .collect();
+            let seeds: Vec<ID3D12Resource> = output_initials
+                .iter()
+                .zip(&output_sizes)
+                .map(|(bytes, &size)| {
+                    let seed = make_buf(
+                        D3D12_HEAP_TYPE_UPLOAD,
+                        size,
+                        D3D12_RESOURCE_FLAG_NONE,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                    );
+                    // SAFETY: mapped upload memory covers the committed buffer.
+                    unsafe {
+                        let mut ptr = std::ptr::null_mut();
+                        seed.Map(0, None, Some(&mut ptr)).unwrap();
+                        std::ptr::write_bytes(ptr.cast::<u8>(), 0xEE, size as usize);
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+                        seed.Unmap(0, None);
+                    }
+                    seed
+                })
+                .collect();
+            let outputs: Vec<ID3D12Resource> = output_sizes
+                .iter()
+                .map(|&size| {
+                    make_buf(
+                        D3D12_HEAP_TYPE_DEFAULT,
+                        size,
+                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )
+                })
+                .collect();
+            let readbacks: Vec<ID3D12Resource> = output_sizes
+                .iter()
+                .map(|&size| {
+                    make_buf(
+                        D3D12_HEAP_TYPE_READBACK,
+                        size,
+                        D3D12_RESOURCE_FLAG_NONE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )
+                })
+                .collect();
+
+            // SAFETY: buffers remain alive through submission; each readback is mapped only after the fence.
+            unsafe {
+                multi_alloc.Reset().unwrap();
+                multi_list.Reset(&multi_alloc, Some(&p.pso)).unwrap();
+                for ((output, seed), &size) in outputs.iter().zip(&seeds).zip(&output_sizes) {
+                    multi_list.CopyBufferRegion(output, 0, seed, 0, size);
+                }
+                let to_uav: Vec<_> = outputs
+                    .iter()
+                    .map(|output| {
+                        crate::host::transition(
+                            output,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )
+                    })
+                    .collect();
+                multi_list.ResourceBarrier(&to_uav);
+                multi_list.SetComputeRootSignature(&p.root);
+                multi_list.SetComputeRoot32BitConstants(
+                    0,
+                    constants.len() as u32,
+                    constants.as_ptr().cast(),
+                    0,
+                );
+                for (i, upload) in uploads.iter().enumerate() {
+                    multi_list.SetComputeRootShaderResourceView(
+                        1 + i as u32,
+                        upload.GetGPUVirtualAddress(),
+                    );
+                }
+                for (i, output) in outputs.iter().enumerate() {
+                    multi_list.SetComputeRootUnorderedAccessView(
+                        1 + inputs.len() as u32 + i as u32,
+                        output.GetGPUVirtualAddress(),
+                    );
+                }
+                multi_list.Dispatch(groups, 1, 1);
+                let to_copy: Vec<_> = outputs
+                    .iter()
+                    .map(|output| {
+                        crate::host::transition(
+                            output,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )
+                    })
+                    .collect();
+                multi_list.ResourceBarrier(&to_copy);
+                for ((output, readback), &size) in outputs
+                    .iter()
+                    .zip(&readbacks)
+                    .zip(&output_sizes)
+                {
+                    multi_list.CopyBufferRegion(readback, 0, output, 0, size);
+                }
+                multi_list.Close().unwrap();
+                let cmd: ID3D12CommandList = windows::core::Interface::cast(&multi_list).unwrap();
+                multi_queue.ExecuteCommandLists(&[Some(cmd)]);
+                multi_fence_val += 1;
+                multi_queue.Signal(&multi_fence, multi_fence_val).unwrap();
+                while multi_fence.GetCompletedValue() < multi_fence_val {
+                    std::thread::yield_now();
+                }
+
+                readbacks
+                    .iter()
+                    .zip(output_initials)
+                    .map(|(readback, initial)| {
+                        let mut ptr = std::ptr::null_mut();
+                        readback.Map(0, None, Some(&mut ptr)).unwrap();
+                        let mut bytes = vec![0u8; initial.len()];
+                        std::ptr::copy_nonoverlapping(
+                            ptr.cast::<u8>(),
+                            bytes.as_mut_ptr(),
+                            bytes.len(),
+                        );
+                        readback.Unmap(0, None);
+                        bytes
+                    })
+                    .collect()
             }
         };
 
@@ -6019,6 +6251,112 @@ mod meshlet_bounds_tests {
             ));
             assert_eq!(out, vec![0x7FC0_0000; 3], "failed to sanitize {bad_offset:?}");
         }
+
+        // Exercise the remaining structured-buffer helpers on the same D3D12 path.
+        let words_bytes = |words: &[u32]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+
+        // TRIANGLES reads vertex, index, and transform streams through t0-t2.
+        let tri_vertices = words_bytes(&[
+            0.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(),
+            1.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(),
+            0.0f32.to_bits(), 1.0f32.to_bits(), 0.0f32.to_bits(),
+        ]);
+        let tri_indices = [0u16, 1, 2, 0]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        let tri_transform = words_bytes(&[
+            1.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(),
+            0.0f32.to_bits(), 1.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(),
+            0.0f32.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits(), 0.0f32.to_bits(),
+        ]);
+        let tri_initial = vec![0xEE; 12 * 4];
+        let tri_result = run_multi_pass(
+            &triangles,
+            &[&tri_vertices, &tri_indices, &tri_transform],
+            &[1, 0, 0, 1, 6, 12, 3, 0, 2, 0, 1, 0, 1, 0, 0, 0],
+            &[&tri_initial],
+            1,
+        );
+        let tri_words = to_u32s(tri_result.into_iter().next().unwrap());
+        assert_eq!(&tri_words[..3], &[1, 0, 1]);
+        assert_eq!(
+            &tri_words[3..12],
+            &[
+                0.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(),
+                1.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(),
+                0.0f32.to_bits(), 1.0f32.to_bits(), 0.0f32.to_bits(),
+            ],
+            "TRIANGLES must read structured vertex/index/transform buffers and write transformed vertices",
+        );
+
+        // INSTANCES resolves one BLAS title address and counts a missing one.
+        let first_instance = [
+            0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444,
+            0x5555_5555, 0x6666_6666, 0x7777_7777, 0x8888_8888,
+            0x9999_9999, 0xAAAA_AAAA, 0xBBBB_BBBB, 0xCCCC_CCCC,
+            0xAB12_3456, 0xF123_4567, 0x5566_7788, 0x1122_3344,
+        ];
+        let second_instance = [
+            0x0101_0101, 0x0202_0202, 0x0303_0303, 0x0404_0404,
+            0x0505_0505, 0x0606_0606, 0x0707_0707, 0x0808_0808,
+            0x0909_0909, 0x0A0A_0A0A, 0x0B0B_0B0B, 0x0C0C_0C0C,
+            0xCD65_4321, 0xA765_4321, 0xEEFF_0011, 0xAABB_CCDD,
+        ];
+        let mut instance_words = first_instance.to_vec();
+        instance_words.extend_from_slice(&second_instance);
+        let instance_src = words_bytes(&instance_words);
+        let instance_table = words_bytes(&[
+            0x5566_7788,
+            0x1122_3344,
+            0x4433_2211,
+            0x8877_6655,
+        ]);
+        let instance_copies = words_bytes(&[0x1234]);
+        let instance_out_initial = vec![0xEE; 32 * 4];
+        let misses_initial = 0u32.to_le_bytes();
+        let array_initial = vec![0xEE; 2 * 4];
+        let instance_result = run_multi_pass(
+            &instances,
+            &[&instance_src, &instance_table, &instance_copies],
+            &[2, 1, 0, 0],
+            &[&instance_out_initial, &misses_initial, &array_initial],
+            1,
+        );
+        let instance_out = to_u32s(instance_result[0].clone());
+        let mut expected_first = first_instance;
+        expected_first[13] &= 0x0FFF_FFFF;
+        expected_first[14] = 0x4433_2211;
+        expected_first[15] = 0x8877_6655;
+        let mut expected_second = second_instance;
+        expected_second[12] &= 0x00FF_FFFF;
+        expected_second[13] &= 0x0FFF_FFFF;
+        expected_second[14] = 0;
+        expected_second[15] = 0;
+        let mut expected_instances = expected_first.to_vec();
+        expected_instances.extend_from_slice(&expected_second);
+        assert_eq!(instance_out, expected_instances);
+        assert_eq!(to_u32s(instance_result[1].clone()), vec![1]);
+        assert_eq!(to_u32s(instance_result[2].clone()), vec![0x1234, u32::MAX]);
+
+        // COPY reads and writes the same structured UAV without overlapping its ranges.
+        let pool_initial = words_bytes(&[
+            1,
+            2,
+            3,
+            4,
+            0xDEAD_BEEF,
+            0xFEED_CAFE,
+            0x1234_5678,
+            0x8765_4321,
+        ]);
+        let copy_result = run_multi_pass(&copy, &[], &[0, 16, 1, 1], &[&pool_initial], 1);
+        assert_eq!(
+            to_u32s(copy_result.into_iter().next().unwrap()),
+            vec![1, 2, 3, 4, 1, 2, 3, 4],
+        );
     }
 }
 
@@ -6137,25 +6475,16 @@ mod live_parts_tests {
         assert_eq!(ranges, [10, 20]);
     }
 
-    #[test]
-    fn triangles_shader_hoists_transform_loads_and_compiles() {
-        use super::{D3DCompile, ID3DBlob, PCSTR, TRIANGLES, s};
+    fn compile_cs_5_1(name: &str, source: &str) {
+        use super::{D3DCompile, ID3DBlob, PCSTR, s};
 
-        let loop_pos = TRIANGLES.find("for (uint t = id.x;").expect("triangle loop present");
-        let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
-        assert!(before_loop.contains("if (transform != 0u && id.x < triangles)"));
-        assert_eq!(before_loop.matches("tf.Load4(").count(), 3);
-        assert_eq!(in_loop.matches("tf.Load4(").count(), 0);
-
-        // Compile the built-in cs_5_1 shader via D3DCompile to verify syntax and
-        // register bindings without needing a GPU device.
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
         // SAFETY: static source string and entry/target literals live for the call.
         let res = unsafe {
             D3DCompile(
-                TRIANGLES.as_ptr().cast(),
-                TRIANGLES.len(),
+                source.as_ptr().cast(),
+                source.len(),
                 PCSTR::null(),
                 None,
                 None,
@@ -6167,42 +6496,59 @@ mod live_parts_tests {
                 Some(&mut errors),
             )
         };
-        assert!(res.is_ok(), "TRIANGLES shader failed to compile: {res:?}");
+        if let Err(e) = res {
+            let msg = errors
+                .map(|b| unsafe {
+                    let s = std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize());
+                    String::from_utf8_lossy(s).into_owned()
+                })
+                .unwrap_or_default();
+            panic!("{name} shader failed to compile ({e}): {msg}");
+        }
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
-        assert!(unsafe { blob.GetBufferSize() } > 0);
+        assert!(unsafe { blob.GetBufferSize() } > 0, "{name} produced empty bytecode");
+    }
+
+    #[test]
+    fn triangles_shader_hoists_transform_loads_and_compiles() {
+        use super::TRIANGLES;
+
+        let loop_pos = TRIANGLES.find("for (uint t = id.x;").expect("triangle loop present");
+        let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
+        assert!(before_loop.contains("if (transform != 0u && id.x < triangles)"));
+        assert_eq!(before_loop.matches("tf[tw").count(), 12);
+        assert_eq!(in_loop.matches("tf[tw").count(), 0);
+
+        compile_cs_5_1("rt::TRIANGLES", TRIANGLES);
     }
 
     #[test]
     fn copy_shader_uses_structured_uav_and_compiles() {
-        use super::{COPY, D3DCompile, ID3DBlob, PCSTR, s};
+        use super::COPY;
 
         assert!(COPY.contains("RWStructuredBuffer<uint>"));
         assert!(!COPY.contains("RWByteAddressBuffer"));
         assert!(!COPY.contains(".Load4("));
 
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: static source string and entry/target literals live for the call.
-        let res = unsafe {
-            D3DCompile(
-                COPY.as_ptr().cast(),
-                COPY.len(),
-                PCSTR::null(),
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
-        };
-        assert!(res.is_ok(), "COPY shader failed to compile: {res:?}");
-        let blob = code.expect("compiled DXBC blob");
-        // SAFETY: valid COM blob returned by D3DCompile.
-        assert!(unsafe { blob.GetBufferSize() } > 0);
+        compile_cs_5_1("rt::COPY", COPY);
+    }
+
+    #[test]
+    fn all_rt_helper_shaders_use_structured_buffers_and_compile() {
+        use super::{COPY, DECODE, INSTANCES, POSITIONS, TRIANGLES};
+
+        for (name, src) in [
+            ("rt::DECODE", DECODE),
+            ("rt::POSITIONS", POSITIONS),
+            ("rt::INSTANCES", INSTANCES),
+            ("rt::TRIANGLES", TRIANGLES),
+            ("rt::COPY", COPY),
+        ] {
+            assert!(!src.contains("ByteAddressBuffer"), "{name} must not use ByteAddressBuffer");
+            assert!(!src.contains("RWByteAddressBuffer"), "{name} must not use RWByteAddressBuffer");
+            compile_cs_5_1(name, src);
+        }
     }
 
     #[test]

@@ -573,7 +573,10 @@ jobs:
           WINEDLLOVERRIDES: mscoree,mshtml=;winemenubuilder.exe=d;d3d12,d3d12core=n
           WINE_D3D_CONFIG: renderer=no3d
           # VK_DRIVER_FILES (set at install) names lavapipe alone; the run
-          # below gives it to larp-shader's binaries only. lavapipe lacks residencyNonResidentStrict, so vkd3d-proton caps
+          # below gives it to larp-shader's binaries and one compute-only
+          # larp-gpu RT helper test. That test creates its own D3D12 device
+          # and bypasses host()'s mesh-shader/barycentric capability gate.
+          # lavapipe lacks residencyNonResidentStrict, so vkd3d-proton caps
           # it at feature level 11_1, and FP32 denormal controls, so at shader
           # model 6.0; larp-shader's device tests need 12_0 and 6.6. These make
           # vkd3d-proton report them anyway: a test that depends on FP32
@@ -592,13 +595,14 @@ jobs:
           ran=0
           table="| Test binary | Exit | Passed | Failed | Ignored | Skipped |"$'\n'"|---|---|---|---|---|---|"
           bad=()
-          # lavapipe is the D3D12 device for larp-shader's binaries alone: their
-          # GPU tests make their own SM 6.6 device and need one. Every other
-          # binary runs with no Vulkan driver, as on a machine without a
-          # supported GPU: larp's host device refuses lavapipe (it lacks
-          # VK_KHR_fragment_shader_barycentric, so vkd3d-proton reports no
-          # SV_Barycentrics and turns its mesh shaders off as well), and in a
-          # test binary that refusal panics.
+          # lavapipe is the D3D12 device for larp-shader's GPU tests and the
+          # compute-only RT helper dispatch test in larp-gpu. The larp-gpu suite
+          # runs normally with Vulkan disabled and skips that one test; a second
+          # exact invocation below requires it to pass on lavapipe.
+          # Other binaries run without Vulkan: the production host refuses lavapipe
+          # because it lacks VK_KHR_fragment_shader_barycentric, so vkd3d-proton
+          # reports no SV_Barycentrics and turns mesh shaders off. Tests using host()
+          # panic on that adapter.
           # Skipped on lavapipe: larp-shader tests whose "hardware" checks
           # expect a real GPU's results. Under this Wine's DXGI every device
           # looks the same, so lavapipe passes for the hardware adapter:
@@ -615,16 +619,25 @@ jobs:
             name="$(basename "$exe")"
             log="$RUNNER_TEMP/$name.log"
             echo "::group::$name"
+            required=()
             if [[ "$manifest" == */crates/larp-shader/Cargo.toml ]]; then
               device=()
               args=(--exact)
               for t in "${shader_skips[@]}"; do args+=(--skip "$t"); done
+            elif [[ "$manifest" == */crates/larp-gpu/Cargo.toml && "$name" == larp_gpu-* ]]; then
+              # Run the full crate suite without Vulkan; the GPU helper gets a
+              # separate exact lavapipe invocation below.
+              device=(VK_LOADER_DRIVERS_DISABLE='*')
+              args=(--skip rt::helper_shader_gpu_tests::rt_helper_shaders_dispatch_and_read_back_on_gpu)
+            elif [[ "$manifest" == */crates/larp-gpu/Cargo.toml ]]; then
+              device=(VK_LOADER_DRIVERS_DISABLE='*')
+              args=()
             else
               device=(VK_LOADER_DRIVERS_DISABLE='*')
               args=()
             fi
             (cd "$(dirname "$manifest")" &&
-              env "${device[@]}" CARGO_MANIFEST_DIR="$PWD" wine "$exe" "${args[@]}") > "$log" 2>&1
+              env "${device[@]}" "${required[@]}" CARGO_MANIFEST_DIR="$PWD" wine "$exe" "${args[@]}") > "$log" 2>&1
             code=$?
             # A test binary's output is untrusted text: stop workflow-command
             # processing while it is replayed (the token is unguessable).
@@ -645,6 +658,30 @@ jobs:
             if [ "$code" -ne 0 ] || ! grep -q '^test result: ok\.' "$log"; then
               echo "::error::$name: exit $code; ${result:-no test result line}"
               bad+=("$name")
+            fi
+            if [[ "$manifest" == */crates/larp-gpu/Cargo.toml && "$name" == larp_gpu-* ]]; then
+              helper_log="$RUNNER_TEMP/$name-rt-helper.log"
+              echo "::group::$name (RT helper on lavapipe)"
+              (cd "$(dirname "$manifest")" &&
+                env REQUIRE_RT_HELPER_GPU_TEST=1 CARGO_MANIFEST_DIR="$PWD" wine "$exe" --exact rt::helper_shader_gpu_tests::rt_helper_shaders_dispatch_and_read_back_on_gpu) > "$helper_log" 2>&1
+              helper_code=$?
+              token="$(openssl rand -hex 16)"
+              echo "::stop-commands::$token"
+              cat "$helper_log"
+              echo "::$token::"
+              echo "::endgroup::"
+              helper_result="$(grep '^test result: ' "$helper_log" || true)"
+              result="$helper_result"
+              if [ -n "$result" ]; then
+                helper_row="| $name (RT helper/lavapipe) | $helper_code | $(count passed) | $(count failed) | $(count ignored) | $(count filtered) |"
+              else
+                helper_row="| $name (RT helper/lavapipe) | $helper_code | no test result line | | | |"
+              fi
+              table+=$'\n'"$helper_row"
+              if [ "$helper_code" -ne 0 ] || ! grep -q '^test result: ok\. 1 passed;' "$helper_log"; then
+                echo "::error::$name RT helper/lavapipe: exit $helper_code; $helper_result"
+                bad+=("$name RT helper/lavapipe")
+              fi
             fi
           done < "$RUNNER_TEMP/tests.tsv"
           wineserver -k
