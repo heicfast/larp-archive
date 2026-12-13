@@ -24,12 +24,10 @@ if not exist "%LARP_GAME_EXE%" (
     exit /b 1
 )
 
-if not exist "%LARP_ROOT%\cache" mkdir "%LARP_ROOT%\cache"
 if not exist "%LARP_ROOT%\data" mkdir "%LARP_ROOT%\data"
 if not exist "%LARP_ROOT%\logs" mkdir "%LARP_ROOT%\logs"
 
-set "LARP_CACHE_DIR=%LARP_ROOT%\cache"
-set "LARP_DATA_DIR=%LARP_ROOT%\data"
+if not defined LARP_DATA_DIR set "LARP_DATA_DIR=%LARP_ROOT%\data"
 set "LARP_DLSS_PATH=%LARP_ROOT%\bin\dlss"
 set "LARP_FSR_PATH=%LARP_ROOT%\bin\fsr"
 set "LARP_SHADER_REPLACE=%LARP_ROOT%\bin\shader-replace"
@@ -48,7 +46,12 @@ echo once more in Safe Mode (no mods, no MFG Unlocker, no frame generation,
 echo windowed, a separate pipeline cache, conservative budgets).
 echo Game:     %LARP_GAME_DIR%
 echo Data:     %LARP_DATA_DIR%
+if defined LARP_CACHE_DIR goto :larp_show_cache
+echo Cache:    resolved by larp.exe; see logs\play.log
+goto :larp_cache_shown
+:larp_show_cache
 echo Cache:    %LARP_CACHE_DIR%
+:larp_cache_shown
 echo Logs:     %LARP_ROOT%\logs
 echo.
 

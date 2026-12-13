@@ -582,19 +582,19 @@ const PIPELINE_NOTE_MAX: u64 = 8 << 20;
 /// `larp run` takes, `LARP_PIPELINE_CACHE_DIR` (`env`) else
 /// `pipeline_cache_dir` of the title's settings file (`setting`), read as
 /// run reads them (`larp_core::config::pipelines_override`); then
-/// `pipelines` under the cache larp uses (`cache`), and under the `cache`
-/// folder beside larp, which the launchers name.
+/// `cache_pipelines` (effective pipelines folder first, followed by preferred
+/// and fallback candidates), and finally `cache/pipelines` beside larp.
 fn pipeline_dirs(
     env: Option<&OsStr>,
     setting: Option<&str>,
-    cache: Option<&Path>,
+    cache_pipelines: &[PathBuf],
     root: &Path,
 ) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let explicit = larp_core::config::pipelines_override(env, setting).map(|(dir, _)| dir);
     for dir in explicit
         .into_iter()
-        .chain(cache.map(|c| c.join("pipelines")))
+        .chain(cache_pipelines.iter().cloned())
         .chain([root.join("cache").join("pipelines")])
     {
         if !dirs.contains(&dir) {
@@ -602,6 +602,31 @@ fn pipeline_dirs(
         }
     }
     dirs
+}
+
+/// Builds candidate pipeline folders in search order for `zip-logs`, putting
+/// the active override (only if usable) or effective fallback cache folder
+/// ahead of unwritable/stale game-volume candidates.
+fn collect_pipeline_dirs(
+    cfg: Option<&larp_core::Config>,
+    env: Option<&OsStr>,
+    setting: Option<&str>,
+    root: &Path,
+) -> Vec<PathBuf> {
+    let Some(cfg) = cfg else {
+        return pipeline_dirs(env, setting, &[], root);
+    };
+    let (resolved, _, rejected) = crate::resolved_pipelines(cfg, env, setting, None);
+    let mut cache_pipelines = Vec::new();
+    if rejected.is_none() && larp_core::config::pipelines_override(env, setting).is_some() {
+        cache_pipelines.push(resolved);
+    }
+    cache_pipelines.push(cfg.effective_cache_subdir("pipelines"));
+    cache_pipelines.push(cfg.cache_dir.join("pipelines"));
+    if let Some(fallback) = &cfg.cache_fallback {
+        cache_pipelines.push(fallback.join("pipelines"));
+    }
+    pipeline_dirs(None, None, &cache_pipelines, root)
 }
 
 /// Adds each of [`PIPELINE_NOTES`] from the first of `dirs` that has it,
@@ -669,7 +694,8 @@ pub fn run(play_log: Option<&Path>) -> Result<()> {
 
     // The data folder larp uses, and whether `LARP_DATA_DIR` names it, read
     // as larp reads the variable (spaces and quotes trimmed, empty = unset).
-    let configured = larp_core::Config::load().ok().map(|c| c.data_dir);
+    let cfg = larp_core::Config::load().ok();
+    let configured = cfg.as_ref().map(|c| c.data_dir.clone());
     let explicit_data = larp_core::config::env_path("LARP_DATA_DIR");
     let mut entries = Vec::new();
     add_logs(&mut entries, root, bin_dir, play_log, explicit_data.as_deref())?;
@@ -684,7 +710,12 @@ pub fn run(play_log: Option<&Path>) -> Result<()> {
     }
     let explicit = std::env::var("LARP_CONTROLS_INI").ok();
     let cwd = std::env::current_dir().ok();
-    let settings_dir = configured.as_ref().map(|d| d.join("7952987A"));
+    let title_settings = cfg.as_ref().and_then(crate::title_settings_file);
+    let settings_dir = title_settings
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .or_else(|| configured.as_ref().map(|d| d.join("7952987A")));
     if let Some(controls) =
         controls_file(explicit.as_deref(), root, bin_dir, cwd.as_deref(), settings_dir.as_deref())
     {
@@ -710,14 +741,13 @@ pub fn run(play_log: Option<&Path>) -> Result<()> {
     }
 
     // 4. the text files beside the compiled pipelines
-    let cache = larp_core::Config::load().ok().map(|c| c.cache_dir);
     let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
     let setting = settings_dir
         .as_ref()
         .and_then(|d| larp_hle::settings::layer_value(&d.join("settings.ini"), "pipeline_cache_dir"));
     add_pipeline_notes(
         &mut entries,
-        &pipeline_dirs(env.as_deref(), setting.as_deref(), cache.as_deref(), root),
+        &collect_pipeline_dirs(cfg.as_ref(), env.as_deref(), setting.as_deref(), root),
     );
 
     let stamp = SystemTime::now()
@@ -1249,7 +1279,7 @@ mod place_tests {
 
 #[cfg(test)]
 mod contents_tests {
-    use super::{PIPELINE_NOTES, add_logs, add_pipeline_notes, pipeline_dirs};
+    use super::{PIPELINE_NOTES, add_logs, add_pipeline_notes, collect_pipeline_dirs, pipeline_dirs};
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
 
@@ -1283,16 +1313,18 @@ mod contents_tests {
     fn the_pipelines_folder_in_use_is_looked_in_first() {
         let root = Path::new("root");
         let env = |v: &'static str| Some(OsStr::new(v));
+        let cache = vec![PathBuf::from("cache").join("pipelines")];
         assert_eq!(
-            pipeline_dirs(env(" elsewhere "), None, Some(Path::new("cache")), root),
+            pipeline_dirs(env(" elsewhere "), None, &cache, root),
             [PathBuf::from("elsewhere"), Path::new("cache").join("pipelines"), root.join("cache").join("pipelines")]
         );
+        let root_cache = vec![root.join("cache").join("pipelines")];
         assert_eq!(
-            pipeline_dirs(env(""), None, Some(&root.join("cache")), root),
+            pipeline_dirs(env(""), None, &root_cache, root),
             [root.join("cache").join("pipelines")]
         );
         assert_eq!(
-            pipeline_dirs(None, None, None, root),
+            pipeline_dirs(None, None, &[], root),
             [root.join("cache").join("pipelines")]
         );
     }
@@ -1306,13 +1338,57 @@ mod contents_tests {
     fn the_pipelines_folder_is_the_one_run_uses() {
         let root = Path::new("root");
         let first = |env: Option<&str>, setting: Option<&str>| {
-            pipeline_dirs(env.map(OsStr::new), setting, None, root).remove(0)
+            pipeline_dirs(env.map(OsStr::new), setting, &[], root).remove(0)
         };
         assert_eq!(first(Some("\"D:\\my pso\" "), None), PathBuf::from(r"D:\my pso"));
         assert_eq!(first(None, Some(r"E:\pso")), PathBuf::from(r"E:\pso"));
         assert_eq!(first(Some(" "), Some(r"E:\pso")), PathBuf::from(r"E:\pso"));
         assert_eq!(first(Some(r"D:\env"), Some(r"E:\pso")), PathBuf::from(r"D:\env"));
         assert_eq!(first(None, Some("default")), root.join("cache").join("pipelines"));
+    }
+
+    #[test]
+    fn fallback_cache_pipelines_is_searched_ahead_of_unwritable_game_cache() {
+        let root = scratch("fallback-notes");
+        let blocked = root.join("Game.larp-cache");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let fallback = root.join("user-cache");
+        std::fs::create_dir_all(fallback.join("pipelines")).unwrap();
+        std::fs::write(fallback.join("pipelines").join("drawn-pipelines.txt"), "from fallback").unwrap();
+        let cfg = larp_core::Config {
+            cache_dir: blocked.clone(),
+            cache_fallback: Some(fallback.clone()),
+            data_dir: root.join("data"),
+            ..Default::default()
+        };
+
+        let dirs = collect_pipeline_dirs(Some(&cfg), None, None, &root);
+        assert_eq!(
+            dirs,
+            [
+                fallback.join("pipelines"),
+                blocked.join("pipelines"),
+                root.join("cache").join("pipelines"),
+            ]
+        );
+        let mut entries = Vec::new();
+        add_pipeline_notes(&mut entries, &dirs);
+        assert_eq!(
+            entries,
+            [("cache/pipelines/drawn-pipelines.txt".to_owned(), b"from fallback".to_vec())]
+        );
+
+        // An unusable override also leaves the effective fallback folder first.
+        let blocked_str = blocked.to_string_lossy().into_owned();
+        let dirs_bad_override = collect_pipeline_dirs(
+            Some(&cfg),
+            Some(OsStr::new(&blocked_str)),
+            None,
+            &root,
+        );
+        assert_eq!(dirs_bad_override[0], fallback.join("pipelines"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `static-samplers.txt` and the pipelines lists are taken from the

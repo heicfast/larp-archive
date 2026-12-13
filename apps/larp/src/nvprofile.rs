@@ -246,7 +246,7 @@ fn check_fixed_drive(drive: char) -> Result<()> {
 
 /// Default isolated NVIDIA DXCache directory under `<cache_dir>/nv-dxcache`.
 pub fn default_dxcache_dir() -> Result<std::path::PathBuf> {
-    Ok(larp_core::Config::load()?.cache_dir.join("nv-dxcache"))
+    Ok(larp_core::Config::load()?.effective_cache_dir().join("nv-dxcache"))
 }
 
 /// Validates, checks drive type, ensures outside repo, creates on disk, and returns normalized `0x00199FFF` path.
