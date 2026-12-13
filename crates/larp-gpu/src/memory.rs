@@ -845,7 +845,7 @@ pub(crate) fn ready(
                 // (counted).
                 crate::bufobj::directory_declared();
             } else {
-                c.shadow.gpu_writes(list, start, len);
+                c.shadow.gpu_writes_directory(list, start, len);
             }
         }
     }

@@ -8301,7 +8301,9 @@ fn readable(
             steady = match (shadow.uploaded(), declared) {
                 (_, true) => None,
                 (true, false) => Some(Steady::Object),
-                (false, false) => Some(Steady::Held { writes: shadow.writes_stay() }),
+                (false, false) => Some(Steady::Held {
+                    writes: shadow.writes_stay() && kind == ResourceType::Uav && STORES.get(),
+                }),
             };
             #[cfg(feature = "diagnostics")]
             {

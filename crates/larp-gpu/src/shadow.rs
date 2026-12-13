@@ -2296,6 +2296,7 @@ impl Shadow {
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
         let len = asked.min(self.start + self.len - address);
         let first = list.hold_copy(self);
+        list.note_held_read(self, address as usize, len as usize);
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
         // noted (the open-lock count), and the first use of each list said
@@ -2703,21 +2704,41 @@ impl Shadow {
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.gpu_writes_inner(list, address, len, true);
+    }
+
+    /// Conservative whole-copy write declaration from the GPU address directory
+    /// (`crate::memory`): does not record an explicit UAV/copy write range for
+    /// held (`only_held`) copies so whole-heap directory scans do not serialize
+    /// unrelated cross-queue reads of the fed graphics heap.
+    #[track_caller]
+    pub(crate) fn gpu_writes_directory(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.gpu_writes_inner(list, address, len, false);
+    }
+
+    #[track_caller]
+    fn gpu_writes_inner(self: &Arc<Self>, list: &HostList, address: u64, len: u64, explicit: bool) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
+        let len = len.min(self.left(address));
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
-        // holds it, as any copy it uses.
+        // holds it and notes explicit write ranges for cross-queue ordering.
         if self.fed {
             list.hold_copy(self);
+            if explicit {
+                list.note_held_write(self, address as usize, len as usize);
+            }
             return;
         }
-        let len = len.min(self.left(address));
         // A buffer object's copy: shaders writing it is a fault of the
         // class's rule. The object leaves the class (mirrored from its next
         // lookup); what these shaders write stays in this copy.
         if let Some(object) = &self.uploaded {
             object.leave(crate::bufobj::Leave::ShaderWrites);
             list.hold_copy(self);
+            if explicit {
+                list.note_held_write(self, address as usize, len as usize);
+            }
             return;
         }
         // Memory the GPU owns: what shaders write stays in the copy; of a
@@ -2727,6 +2748,9 @@ impl Shadow {
                 crate::pieces::gpu_written(address, len);
             }
             list.hold_copy(self);
+            if explicit {
+                list.note_held_write(self, address as usize, len as usize);
+            }
             if self.readback.is_some() {
                 list.note_readback(self, address as usize, len as usize);
             }
