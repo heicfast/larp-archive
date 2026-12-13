@@ -25,6 +25,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+mod drop_pause;
 mod haptics;
 mod taps;
 mod playstation;
@@ -965,6 +966,7 @@ struct Slot {
 
 struct State {
     mapped: bool,
+    drop_pause: drop_pause::DropPause,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -1021,6 +1023,7 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                drop_pause: Default::default(),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1167,6 +1170,13 @@ impl State {
             note_input(LastInput::KeyboardMouse);
         }
         let any_pad = pads.iter().any(Option::is_some);
+        // While the pad in use is gone, no stand-in: the title shows its own
+        // "controller disconnected" screen.
+        let held_back = self.drop_pause.poll(drop_pause::Seen {
+            any_pad,
+            last: last_input(),
+            blocked,
+        });
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             // Relative mouse packets received during the other device's turn
@@ -1175,7 +1185,7 @@ impl State {
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
-        let fallback = (!any_pad).then(PadState::default);
+        let fallback = (!any_pad && !held_back).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
