@@ -170,6 +170,7 @@ mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
+mod work_queue;
 #[cfg(feature = "diagnostics")]
 mod writers;
 

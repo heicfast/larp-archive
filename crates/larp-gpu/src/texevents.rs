@@ -16,7 +16,7 @@
 //!   event order. After the call the texture is made by the first that
 //!   needs it ([`Hosted`]), and the levels' bytes are read from the address
 //!   the view names and detiled into upload memory, by the layer's texture
-//!   thread or by the drain that reaches the upload first ([`Late`]): the
+//!   workers or by the drain that reaches the upload first ([`Late`]): the
 //!   title keeps the memory a view names as it is until it releases it.
 //! - A submission puts the queued copies on the host queue ahead of its
 //!   lists (`Host::texture_send`, [`take`]), then makes the slots the events
@@ -213,7 +213,7 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
     let mut total = 0u64;
     for (start, count) in ranges {
         // (A next range starts on the placement alignment; the first at 0.)
-        total = total.next_multiple_of(PLACEMENT);
+        total = total.checked_next_multiple_of(PLACEMENT)?;
         let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
         let mut rows = vec![0u32; count as usize];
         let mut bytes = 0;
@@ -230,14 +230,17 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
                 Some(&mut bytes),
             );
         }
+        if bytes == 0 || bytes == u64::MAX {
+            return None;
+        }
         for (i, (mut footprint, rows)) in footprints.into_iter().zip(rows).enumerate() {
-            footprint.Offset += total;
+            footprint.Offset = footprint.Offset.checked_add(total)?;
             let sub = start + i as u32;
             let (mip, slice) = if three_d { (sub, 0) } else { (sub % mips, sub / mips) };
             parts.push(crate::texture::Part { mip: base + mip, slice, footprint, rows });
             subs.push(sub);
         }
-        total += bytes;
+        total = crate::texture::detile_upload_bytes(total.checked_add(bytes)?, &parts)?;
     }
     Some(Footprints { parts, subresources: subs, total })
 }
@@ -417,7 +420,7 @@ const MIP_HANDLE: usize = 3;
 /// A host texture of the registry.
 ///
 /// The event that makes it only describes it. The texture itself is made
-/// by the first that needs it ([`Hosted::texture`]): the texture thread,
+/// by the first that needs it ([`Hosted::texture`]): a texture worker,
 /// handed the event's upload at once, before it reads the bytes; or, if
 /// they come first, the drain that sends the upload or a bind or copy that
 /// makes a slot showing it. A mip handle's texture is made ahead too, once
@@ -505,17 +508,16 @@ static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 /// Makes ahead ([`Hosted::make_ahead`]) the host had no memory for (left
-/// to the maker that needs the texture). Written by the one thread that
-/// makes ahead.
+/// to the maker that needs the texture).
 #[cfg(feature = "diagnostics")]
 static AHEAD_FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
 pub(crate) enum Maker {
-    /// The texture thread, before it reads the levels' bytes.
+    /// A texture worker, before it reads the levels' bytes.
     Thread = 0,
-    /// A drain: its upload, or the read the texture thread had not
+    /// A drain: its upload, or the read a texture worker had not
     /// reached.
     Drain = 1,
     /// A bind or a copy that makes a slot showing it.
@@ -523,7 +525,7 @@ pub(crate) enum Maker {
     /// The mip handles' copies ahead of a submission (`Host::mips_send`).
     #[cfg(feature = "diagnostics")]
     Handles = 3,
-    /// The mip handles' thread that makes the textures of queued copies
+    /// The mip handles' worker pool that makes the textures of queued copies
     /// before the drain that sends them (`crate::mips`).
     #[cfg(feature = "diagnostics")]
     Ahead = 4,
@@ -672,7 +674,7 @@ impl Hosted {
     }
 
     /// Makes its texture ahead of the first that needs it, on the mip
-    /// handles' thread (`crate::mips`), which holds no lock of theirs. One
+    /// handles' worker pool (`crate::mips`), which holds no lock of theirs. One
     /// that needs it meanwhile waits for this make instead of placing a
     /// second texture ([`ahead_or_now`]); a make the host has no memory
     /// for is left to that one, which asks again after the frame's trim
@@ -1093,7 +1095,7 @@ struct Pending {
 /// A queued upload's bytes. The title leaves the memory a view names as it
 /// is from the view's write to the memory's release (on the console the GPU
 /// reads it there at every draw), so the bytes need not be read inside the
-/// title's call: the texture thread reads and detiles them ([`read_late`]),
+/// title's call: the texture workers read and detile them ([`read_late`]),
 /// or the drain that reaches the upload first. A release of the memory
 /// marks the upload ([`release`], before the memory goes): a read that ends
 /// after the mark is thrown away, and none starts.
@@ -1103,7 +1105,7 @@ struct Late {
     address: u64,
     state: Mutex<Bytes>,
     /// Told when a read ends or the upload is dropped (a drain waits for a
-    /// read the texture thread is in).
+    /// read a texture worker is in).
     settled: std::sync::Condvar,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -1111,14 +1113,21 @@ unsafe impl Send for Late {}
 // SAFETY: as above.
 unsafe impl Sync for Late {}
 
-enum Bytes {
+struct ReadUpload<R = ID3D12Resource> {
+    buffer: R,
+    offset: u64,
+    arena: Option<usize>,
+    pin: Option<crate::staging::Pin>,
+}
+
+enum Bytes<R = ID3D12Resource> {
     /// Not read yet.
     Waiting,
     /// One thread is reading them.
     Reading,
-    /// In upload memory (the buffer and the offset in it; none: they could
-    /// not be detiled, no copy), with the bytes counted against [`BOUND`].
-    Read(Option<(ID3D12Resource, u64)>, u64),
+    /// In upload memory (`ReadUpload`; none: they could not be detiled, no
+    /// copy), with the bytes counted against [`BOUND`].
+    Read(Option<ReadUpload<R>>, u64),
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
     Dropped,
@@ -1134,22 +1143,26 @@ impl Late {
     }
 }
 
-fn drop_for_release(state: &Mutex<Bytes>, settled: &std::sync::Condvar) -> Option<u64> {
+fn drop_for_release<R>(
+    state: &Mutex<Bytes<R>>,
+    settled: &std::sync::Condvar,
+) -> Option<(u64, Bytes<R>)> {
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    let freed = match std::mem::replace(&mut *guard, Bytes::Dropped) {
+    let old = std::mem::replace(&mut *guard, Bytes::Dropped);
+    drop(guard);
+    let freed = match &old {
         Bytes::Dropped => return None,
-        Bytes::Read(_, bytes) => bytes,
+        Bytes::Read(_, bytes) => *bytes,
         Bytes::Waiting | Bytes::Reading => 0,
     };
-    drop(guard);
     settled.notify_all();
-    Some(freed)
+    Some((freed, old))
 }
 
-fn settle_reading(
-    state: &Mutex<Bytes>,
+fn settle_reading<R>(
+    state: &Mutex<Bytes<R>>,
     settled: &std::sync::Condvar,
-    to: Bytes,
+    to: Bytes<R>,
     reserved: u64,
     by_drain: bool,
     release_bytes: impl FnOnce(u64),
@@ -1169,8 +1182,8 @@ fn settle_reading(
 
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
 /// other reader (a drain then waits for it) or of no use any more.
-/// `by_drain`: a drain reads what the texture thread has not reached; the
-/// texture thread leaves an upload over the upload bound to the drain.
+/// `by_drain`: a drain reads what the texture workers have not reached; a
+/// texture worker leaves an upload over the upload bound to the drain.
 fn read_late(late: &Late, by_drain: bool) {
     {
         let mut state = late.state();
@@ -1187,8 +1200,8 @@ fn read_late(late: &Late, by_drain: bool) {
     let began = std::time::Instant::now();
     // No lock is held over the read: a release marks the upload and goes on.
     let settle = |to: Bytes| settle_reading(&late.state, &late.settled, to, 0, true, |_| {});
-    // The host texture, if no slot needed it yet: here, on the texture
-    // thread, for nearly every one. One the host has no memory for has no
+    // The host texture, if no slot needed it yet: here, on a texture
+    // worker, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
     // Its event's view is made with it, long before a slot shows it
     // ([`view_age`]).
@@ -1228,7 +1241,7 @@ fn read_late(late: &Late, by_drain: bool) {
             },
         )
     });
-    let (Some(f), Some(((buffer, offset, at), epoch))) = (footprints, memory) else {
+    let (Some(f), Some((cut, epoch))) = (footprints, memory) else {
         // No upload memory: the drain's turn, which goes without the copy.
         settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
         return;
@@ -1239,13 +1252,19 @@ fn read_late(late: &Late, by_drain: bool) {
         if check_on() {
             hash = Some(hash_runs(tiled, &late.shape.runs));
         }
-        crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
+        crate::texture::detile_into(&late.shape.layout, tiled, cut.data, &f.parts)
     });
     let counted = if by_drain { 0 } else { f.total };
+    let ready = detiled.then_some(ReadUpload {
+        buffer: cut.buffer,
+        offset: cut.offset,
+        arena: cut.arena,
+        pin: cut.pin,
+    });
     if !settle_reading(
         &late.state,
         &late.settled,
-        Bytes::Read(detiled.then_some((buffer, offset)), counted),
+        Bytes::Read(ready, counted),
         f.total,
         by_drain,
         |n| with_queue(|q| q.unreserve(epoch, n)),
@@ -1285,40 +1304,41 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
-fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
+/// Maximum workers in the [`send_late`] texture detiling pool (capped to keep
+/// per-worker TLS read buffers bounded).
+const LATE_MAX_WORKERS: usize = 3;
+
+/// Ensures the `larp-textures` detiling pool is initialized outside locks.
+fn late_pool() -> Option<&'static Arc<crate::work_queue::WorkQueue<Arc<Late>>>> {
+    static POOL: OnceLock<Option<Arc<crate::work_queue::WorkQueue<Arc<Late>>>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = crate::work_queue::pool_workers(
+            crate::work_queue::available_parallelism(),
+            LATE_MAX_WORKERS,
+        );
+        crate::work_queue::spawn_pool(
+            "larp-textures",
+            workers,
+            None,
+            crate::host::frame_thread,
+            |late: Arc<Late>| {
                 read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
-            }
-        }
-    });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+            },
+        )
+    })
+    .as_ref()
+}
+
+/// Hands `late` to the texture worker pool, initialized ahead of `REGISTRY`.
+/// Without workers, the drain reads it.
+fn send_late(late: &Arc<Late>) {
+    if let Some(pool) = late_pool() {
+        let _ = pool.push(late.clone());
     }
 }
 
-struct Arena {
-    buffer: ID3D12Resource,
-    data: *mut u8,
-    used: u64,
-}
-
-#[derive(Default)]
 struct Queue {
-    uploads: Vec<Pending>,
+    pending: Vec<Pending>,
     /// Title slots the events wrote, to make at the drain.
     mirrors: Vec<u64>,
     /// Title slots to make null at the drain if their host slot still shows
@@ -1330,53 +1350,41 @@ struct Queue {
     /// ([`Queue::taken`]): bytes a read reserved in an earlier epoch are no
     /// longer in `bytes`, so its undo leaves `bytes` alone ([`Queue::unreserve`]).
     epoch: u64,
-    arena: Option<Arena>,
+    uploads: crate::staging::PinnedStaging,
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
 }
-// SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
-// only by the thread that cut the piece.
+// SAFETY: D3D12 objects are free-threaded; each arena cut's mapping is
+// written only by the thread that cut it.
 unsafe impl Send for Queue {}
 
-/// Upload memory a cut lacks ([`Queue::cut`]): a buffer of its own of
-/// that many bytes, or a new arena.
-enum Want {
-    Own(u64),
-    Arena,
-}
-
-/// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
-enum Made {
-    Own(ID3D12Resource, *mut u8),
-    Arena(Arena),
-}
-
-/// A cut of upload memory: the buffer, the offset in it, where the CPU
-/// writes the bytes.
-type Cut = (ID3D12Resource, u64, *mut u8);
-
-/// The upload memory `want` asks for. Called with no lock held: a creation
-/// is a driver call.
-fn make_upload(want: Want) -> Option<Made> {
-    let host = crate::host::host()?;
-    Some(match want {
-        Want::Own(len) => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
-            Made::Own(buffer, data)
+impl Default for Queue {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+            mirrors: Vec::new(),
+            unbind: Vec::new(),
+            bytes: 0,
+            epoch: 0,
+            uploads: crate::staging::PinnedStaging::new(
+                ARENA,
+                OWN_UPLOAD,
+                PLACEMENT,
+                false,
+                "texture events' upload memory",
+                |_, _| {},
+                Some(&UPLOAD_STATS),
+            ),
+            objects: Vec::new(),
         }
-        Want::Arena => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
-            crate::host::name(&buffer, || "texture events' upload memory".into());
-            Made::Arena(Arena { buffer, data, used: 0 })
-        }
-    })
+    }
 }
 
 impl Queue {
     /// Whether a read of `total` bytes may cut upload memory now: only while
     /// its entry is still being read (`reading`: a release has not dropped
-    /// it, so its memory is still the title's), and for the texture thread
+    /// it, so its memory is still the title's), and for the texture workers
     /// only within the upload bound. Decided under `QUEUE`, which a release
     /// also holds while it drops entries, so none drops it between this and
     /// the reservation.
@@ -1397,35 +1405,6 @@ impl Queue {
         self.bytes = 0;
         self.epoch = self.epoch.wrapping_add(1);
     }
-
-    /// `len` bytes of upload memory on [`PLACEMENT`], cut from the arena, or
-    /// what must be made first. `made`, memory made for an earlier `Want` of
-    /// the same `len`: a buffer of its own is taken; an arena replaces the
-    /// current one only if that still lacks room. What is not used any more
-    /// (the made arena, or the one it replaced) is handed back, to be let go
-    /// after the lock.
-    fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
-        if len > OWN_UPLOAD {
-            return match made {
-                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
-                _ => Err(Want::Own(len)),
-            };
-        }
-        let len = len.next_multiple_of(PLACEMENT);
-        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
-            match made {
-                Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
-                _ => return Err(Want::Arena),
-            }
-        } else {
-            made
-        };
-        let a = self.arena.as_mut().ok_or(Want::Arena)?;
-        let at = a.used;
-        a.used += len;
-        // SAFETY: inside the arena's mapping (`ARENA` bytes).
-        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
-    }
 }
 
 /// `len` bytes of upload memory cut under `QUEUE`, and `then` run on the
@@ -1433,25 +1412,29 @@ impl Queue {
 /// lock whether to cut at all (`None` if not).
 ///
 /// `QUEUE` protects the queue only: memory to be made (a new arena, or a
-/// buffer of its own over [`OWN_UPLOAD`]) is made with the lock let go
-/// ([`make_upload`]), so that the drains are not held up by a creation;
-/// then the lock is taken again, `may` decided again, and the cut made
-/// with the new memory, which replaces the arena only if it still lacks
-/// room (another cut may have made one meanwhile; the spare is let go after
-/// the lock).
-fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
+/// buffer of its own over [`OWN_UPLOAD`]) is made unlocked via
+/// [`crate::staging::PinnedWant::make`], so that drains are not held
+/// up by creation; then `QUEUE` is re-acquired, `may` re-checked, and
+/// `cut_with` installs the new memory, dropping any spare outside `QUEUE`.
+fn upload_then<R>(
+    len: u64,
+    may: impl Fn(&Queue) -> bool,
+    then: impl FnOnce(&mut Queue, UploadCut) -> R,
+) -> Option<R> {
+    let finished = crate::host::finished();
     let want = {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
             return None;
         }
-        match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
+        match q.uploads.cut(len, finished) {
+            Ok(cut) => return Some(then(q, cut)),
             Err(want) => want,
         }
     };
-    let made = make_upload(want)?;
+    let made = want.make()?;
+    let finished = crate::host::finished();
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
@@ -1459,12 +1442,23 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         drop(made);
         return None;
     }
-    let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    let (cut, spare) = match q.uploads.cut_with(len, made, finished) {
+        Ok(res) => res,
+        Err(rejected) => {
+            drop(g);
+            drop(rejected);
+            return None;
+        }
+    };
     let r = then(q, cut);
     drop(g);
     drop(spare);
     Some(r)
 }
+
+static UPLOAD_STATS: crate::staging::UploadStats = crate::staging::UploadStats::new();
+static UPLOAD_REPORT: crate::staging::UploadReport =
+    crate::staging::UploadReport::new(&UPLOAD_STATS);
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
 
@@ -1481,7 +1475,7 @@ thread_local! {
 }
 
 /// Who reads title memory through [`with_runs`] (counted apart where pages
-/// are not there): an entry's read by the texture thread, by a drain (one
+/// are not there): an entry's read by a texture worker, by a drain (one
 /// it reached first, over the upload bound, or again after a write of
 /// ours), a texture object's host copy at its event or making, the check's
 /// hash.
@@ -1685,6 +1679,9 @@ pub(crate) fn placed(view: &View) {
         told(address);
         return;
     };
+    // Initialize the texture worker pool before taking `REGISTRY` so thread
+    // spawning never runs under the registry lock.
+    let _ = late_pool();
     let (kind, refill, others) = with_registry(|r| {
         let found = match r.entries.get(&address) {
             Some(e) if e.key == key && e.first == first => (AGAIN, Some(e.hosted.clone())),
@@ -1779,7 +1776,7 @@ pub(crate) fn placed(view: &View) {
         // Under the registry's lock: the queue's order is the registry's.
         hosted.queued.fetch_add(1, Relaxed);
         let late = Late::new(hosted, shape, address);
-        with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
+        with_queue(|q| q.pending.push(Pending { late: late.clone(), frame }));
         let _zone = larp_tracy::zone!("texture events: the placement handed to the reader");
         send_late(&late);
     });
@@ -3011,10 +3008,59 @@ pub(crate) fn slots_showing_batch(addresses: &[u64]) -> Vec<u64> {
     with_registry(|r| collect_slots_showing(addresses, &r.by_address))
 }
 
-/// `len` bytes of the upload memory the registry's copies are cut from: the
-/// buffer, the offset in it, where the CPU writes them (`crate::mips`).
-pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+/// Upload cut returned by [`upload_memory`]: buffer, offset, mapping
+/// pointer, arena index, and lock-free pin (`crate::mips`).
+pub(crate) type UploadCut = crate::staging::PinnedCut;
+
+/// `len` bytes of the upload memory the registry's copies are cut from
+/// (`crate::mips`).
+pub(crate) fn upload_memory(len: u64) -> Option<UploadCut> {
     upload_then(len, |_| true, |_, cut| cut)
+}
+
+/// Marks mip-handle upload `arenas` as referenced by GPU submission `number`
+/// before the caller drops their `Pin`s.
+pub(crate) fn mark_uploads_submitted(arenas: impl IntoIterator<Item = usize>, number: u64) {
+    let mut arenas = arenas.into_iter().peekable();
+    if arenas.peek().is_none() {
+        return;
+    }
+    with_queue(|q| {
+        for arena in arenas {
+            q.uploads.submitted(Some(arena), number);
+        }
+    });
+}
+
+/// Drops idle spare upload arenas past `IDLE_MS` outside `QUEUE`.
+pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    let (released, stats) = match QUEUE.try_lock() {
+        Ok(mut g) => {
+            let Some(q) = g.as_mut() else { return };
+            (q.uploads.trim(finished, now), q.uploads.stats())
+        }
+        Err(_) => return,
+    };
+    if !released.is_empty() {
+        tracing::debug!(
+            arenas = released.len(),
+            made = stats.0,
+            reused = stats.1,
+            own = stats.2,
+            "texture events: released idle upload arenas"
+        );
+    }
+}
+
+/// Logs periodic upload-arena allocation, reuse, and dedicated-own fallback
+/// counts without locking `QUEUE`.
+pub(crate) fn line() {
+    const EVERY_MS: u64 = 60_000;
+    if let Some(text) =
+        UPLOAD_REPORT.take_line("texture events", crate::host::now_ms(), EVERY_MS)
+    {
+        tracing::info!("{text}");
+    }
 }
 
 /// The memory `[start, start + len)` holds no texture any more: the entries
@@ -3030,7 +3076,8 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
     // The staged views' entries of every view written of the range end,
     // whether or not the registry has an entry there.
     crate::descriptor::stage::left(start, end);
-    with_registry(|r| {
+    let mut displaced = Vec::new();
+    let gone = with_registry(|r| {
         let gone: Vec<u64> = r.entries.range(start..end).map(|(a, _)| *a).collect();
         for a in &gone {
             r.remove_entry(*a);
@@ -3054,16 +3101,21 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             // Before the memory goes: a read of it that has not ended is
             // thrown away (`read_late`), and none starts.
             let mut freed = 0;
-            for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
-                let Some(bytes) = drop_for_release(&p.late.state, &p.late.settled) else { continue };
+            for p in q.pending.iter().filter(|p| (start..end).contains(&p.late.address)) {
+                let Some((bytes, old)) = drop_for_release(&p.late.state, &p.late.settled) else {
+                    continue;
+                };
                 freed += bytes;
+                displaced.push(old);
                 add(DROPPED, 1);
             }
             q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
         });
         gone.len() as u64
-    })
+    });
+    drop(displaced);
+    gone
 }
 
 /// A write of the layer's own into title memory `[at, at + len)`
@@ -3095,7 +3147,7 @@ pub(crate) fn ours(at: usize, len: usize) {
                     );
                     e.hosted.queued.fetch_add(1, Relaxed);
                     // (Read at the drain, after the write.)
-                    q.uploads.push(Pending {
+                    q.pending.push(Pending {
                         late: Late::new(e.hosted.clone(), e.shape.clone(), a),
                         frame: crate::frame::current(),
                     });
@@ -3131,17 +3183,30 @@ pub fn video_skipped(why: VideoSkip) {
     );
 }
 
-/// An upload into a title texture object's host copy, which the lists'
-/// state tracking moves ([`take_objects`]).
-pub(crate) struct ObjectUpload {
+/// Queued upload into a title texture object's host copy before submission.
+struct ObjectUpload {
+    host: Arc<crate::resource::HostTexture>,
+    buffer: ID3D12Resource,
+    copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    arena: Option<usize>,
+    pin: Option<crate::staging::Pin>,
+}
+// SAFETY: D3D12 resources are free-threaded, and `Pin` is Send.
+unsafe impl Send for ObjectUpload {}
+
+/// An upload into a title texture object's host copy handed out at
+/// submission ([`take_objects`]).
+pub(crate) struct TakenObjectUpload {
     pub(crate) host: Arc<crate::resource::HostTexture>,
     /// The upload memory, and per subresource the footprint of its bytes
     /// in it.
     pub(crate) buffer: ID3D12Resource,
     pub(crate) copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    /// Whether `buffer` is a dedicated upload buffer to retire after copy.
+    pub(crate) own_buffer: bool,
 }
 // SAFETY: D3D12 resources are free-threaded.
-unsafe impl Send for ObjectUpload {}
+unsafe impl Send for TakenObjectUpload {}
 
 /// What last filled the host copies of the textures at an address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3714,11 +3779,16 @@ fn feed_made(
         for (resource, kind, host, layout, f, _) in jobs {
             // A host copy fed already that misses an event keeps the last
             // one's contents: counted apart.
-            let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
+            let Some(cut) = upload_then(f.total, |_| true, |_, cut| cut) else {
                 add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
                 continue;
             };
-            if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
+            if !crate::texture::detile_into(
+                &layout,
+                &tiled[..layout.size as usize],
+                cut.data,
+                &f.parts,
+            ) {
                 add(NOT_DETILED, 1);
                 if host.fed() {
                     add(EVENT_LOST, 1);
@@ -3731,7 +3801,7 @@ fn feed_made(
                 .zip(&f.subresources)
                 .map(|(p, &sub)| {
                     let mut footprint = p.footprint;
-                    footprint.Offset += offset;
+                    footprint.Offset += cut.offset;
                     (sub, footprint)
                 })
                 .collect();
@@ -3739,7 +3809,15 @@ fn feed_made(
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
+            with_queue(|q| {
+                q.objects.push(ObjectUpload {
+                    host: host.clone(),
+                    buffer: cut.buffer,
+                    copies,
+                    arena: cut.arena,
+                    pin: cut.pin,
+                });
+            });
             fed.push((resource, host));
         }
     });
@@ -3972,9 +4050,26 @@ fn fed_check(resource: crate::object::This) {
 /// The uploads into title texture objects' host copies that wait (`Host::
 /// object_send`, ahead of the submission's lists: their copy takes each
 /// texture from the layouts the lists submitted so far left it in and
-/// back).
-pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    with_queue(|q| std::mem::take(&mut q.objects))
+/// back), marking upload arenas submitted in `number`.
+pub(crate) fn take_objects(number: u64) -> Vec<TakenObjectUpload> {
+    with_queue(|q| {
+        if q.objects.is_empty() {
+            return Vec::new();
+        }
+        let queued = std::mem::take(&mut q.objects);
+        let mut out = Vec::with_capacity(queued.len());
+        for u in queued {
+            q.uploads.submitted(u.arena, number);
+            out.push(TakenObjectUpload {
+                host: u.host,
+                buffer: u.buffer,
+                copies: u.copies,
+                own_buffer: u.arena.is_none(),
+            });
+            drop(u.pin);
+        }
+        out
+    })
 }
 
 /// An upload a drain records.
@@ -3983,15 +4078,18 @@ pub(crate) struct Upload {
     /// The upload memory and the offset of its bytes, with the shape that
     /// lays them out; none: no copy.
     from: Option<(ID3D12Resource, u64, Arc<Shape>)>,
+    own_buffer: bool,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Upload {}
 
 impl Upload {
-    /// The upload memory it copies from, to hold until its submission
-    /// finished.
-    pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {
-        self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
+    /// Returns the dedicated upload buffer when this upload bypassed the
+    /// arena ring (`arena.is_none()`), to hold until its submission finishes.
+    pub(crate) fn own_buffer(&self) -> Option<ID3D12Resource> {
+        self.own_buffer
+            .then(|| self.from.as_ref().map(|(buffer, _, _)| buffer.clone()))
+            .flatten()
     }
 
     /// The upload buffer, and per subresource of the host texture the
@@ -4023,10 +4121,10 @@ pub(crate) struct Drained {
     pub(crate) mirrors: Vec<u64>,
 }
 
-/// What waits for the submission about to start (`Host::texture_send`):
+/// What waits for the submission `number` about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
-/// detiled now. None if nothing waits.
-pub(crate) fn take() -> Option<Drained> {
+/// detiled now, marking any upload arenas submitted in `number`.
+pub(crate) fn take(number: u64) -> Option<Drained> {
     let _zone = larp_tracy::zone!("texture events: take for a submission");
     #[cfg(feature = "diagnostics")]
     {
@@ -4042,24 +4140,31 @@ pub(crate) fn take() -> Option<Drained> {
     let began = std::time::Instant::now();
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
-    // the texture thread has not reached, and waits for the one it is in.
+    // the texture workers have not reached, and waits for any they are in.
     let (pending, mirrors, unbind) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
+            q.pending.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
         for late in &unread {
             read_late(late, true);
         }
         let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
+            if q.pending
+                .iter()
+                .any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading))
+            {
                 return None;
             }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
+            if q.pending.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
                 return Some(None);
             }
             q.taken();
-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
+            Some(Some((
+                std::mem::take(&mut q.pending),
+                std::mem::take(&mut q.mirrors),
+                std::mem::take(&mut q.unbind),
+            )))
         });
         match taken {
             Some(taken) => break taken?,
@@ -4068,6 +4173,7 @@ pub(crate) fn take() -> Option<Drained> {
     };
     add(DRAINS, 1);
     let mut uploads = Vec::with_capacity(pending.len());
+    let mut used_arenas: Vec<(usize, Option<crate::staging::Pin>)> = Vec::new();
     #[cfg(feature = "diagnostics")]
     let now = crate::frame::current();
     for p in pending {
@@ -4075,16 +4181,38 @@ pub(crate) fn take() -> Option<Drained> {
         late.hosted.queued.fetch_sub(1, Relaxed);
         #[cfg(feature = "diagnostics")]
         waited(now.saturating_sub(p.frame), late.hosted.ready());
-        let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
-            Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
-            _ => None,
+        let (from, own_buffer) = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
+            Bytes::Read(
+                Some(ReadUpload {
+                    buffer,
+                    offset,
+                    arena,
+                    pin,
+                }),
+                _,
+            ) => {
+                let own_buffer = arena.is_none();
+                if let Some(idx) = arena {
+                    used_arenas.push((idx, pin));
+                }
+                (Some((buffer, offset, late.shape.clone())), own_buffer)
+            }
+            _ => (None, false),
         };
         if let Some((_, _, shape)) = &from
             && let Some(Some(f)) = shape.footprints.get()
         {
             add(COPIES, f.parts.len() as u64);
         }
-        uploads.push(Upload { hosted: late.hosted.clone(), from });
+        uploads.push(Upload { hosted: late.hosted.clone(), from, own_buffer });
+    }
+    if !used_arenas.is_empty() {
+        with_queue(|q| {
+            for &(idx, _) in &used_arenas {
+                q.uploads.submitted(Some(idx), number);
+            }
+        });
+        drop(used_arenas);
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -4136,10 +4264,10 @@ pub(crate) struct DrainStats {
     /// Host textures the mip handles' copies were the first to need
     /// ([`Maker::Handles`]): those not made ahead.
     pub(crate) made_handles: u64,
-    /// Host textures the mip handles' thread made ahead of the drain that
+    /// Host textures the mip handles' worker pool made ahead of the drain that
     /// sends their copies ([`Maker::Ahead`]).
     pub(crate) made_ahead: u64,
-    /// Textures left to the drain because the thread's queue had no place
+    /// Textures left to the drain because the ahead pool's queue had no place
     /// for them (`crate::mips::ahead_no_place`), and because the host had
     /// no memory for the make ahead.
     pub(crate) ahead_no_place: u64,
@@ -4586,7 +4714,7 @@ mod at {
     /// Reads of an upload's bytes thrown away: their memory was released
     /// while they were read.
     pub(super) const READ_RELEASED: usize = 152;
-    /// Microseconds the texture thread, and the drains, read and detiled.
+    /// Microseconds the texture workers, and the drains, read and detiled.
     pub(super) const LATE_US: usize = 153;
     pub(super) const DRAIN_READ_US: usize = 154;
     /// Slots the title freed (`super::slot_freed`) while they showed a
@@ -4657,7 +4785,7 @@ pub(crate) fn report(frames: f64) {
     let per = |i: usize| c[i] as f64 / frames;
     let mb = |i: usize| c[i] as f64 / 1e6 / frames;
     let (entries, slots) = with_registry(|r| (r.entries.len(), r.by_handle.len()));
-    let (waiting, mb_waiting) = with_queue(|q| (q.uploads.len(), q.bytes as f64 / 1e6));
+    let (waiting, mb_waiting) = with_queue(|q| (q.pending.len(), q.bytes as f64 / 1e6));
     tracing::debug!(
         "  texture events per frame, placed views: new address {:.1}, same address other \
          levels {:.1}, same address another texture {:.1}, same texture again {:.1}; read and detiled {:.2} MB by the \
@@ -5422,7 +5550,7 @@ pub mod mips {
 mod tests {
     use std::sync::{Condvar, Mutex};
 
-    use super::{BOUND, Bytes, Queue, drop_for_release, settle_reading};
+    use super::{BOUND, Bytes, Queue, ReadUpload, drop_for_release, settle_reading};
 
     /// A read released after it reserved, across a drain and a new
     /// reservation (`release -> drain -> reserve -> settle_reading`): its
@@ -5433,9 +5561,9 @@ mod tests {
         let mut q = Queue::default();
         q.bytes += f_total;
         let reserved_in = q.epoch;
-        let state = Mutex::new(Bytes::Reading);
+        let state = Mutex::<Bytes>::new(Bytes::Reading);
         let settled = Condvar::new();
-        assert_eq!(drop_for_release(&state, &settled), Some(0));
+        assert_eq!(drop_for_release(&state, &settled).map(|(b, _)| b), Some(0));
         q.taken();
         assert_eq!(q.bytes, 0);
         q.bytes += newer;
@@ -5454,7 +5582,7 @@ mod tests {
 
     /// A read released while its host texture was made
     /// (`release -> upload_then`): no upload memory is cut for it and
-    /// nothing is reserved, by the texture thread or a drain.
+    /// nothing is reserved, by a texture worker or a drain.
     #[test]
     fn a_dropped_read_reserves_nothing() {
         let q = Queue { bytes: 0, ..Queue::default() };
@@ -5475,11 +5603,11 @@ mod tests {
         // Non-drain thread reserves f.total in q.bytes, is released while Bytes::Reading,
         // and settle_reading undoes only f.total while preserving unrelated upload bytes.
         let mut q_bytes = unrelated + f_total;
-        let state = Mutex::new(Bytes::Reading);
+        let state = Mutex::<Bytes>::new(Bytes::Reading);
         let settled = Condvar::new();
 
         // Release during Reading keeps reservation untouched until settle_reading observes it.
-        assert_eq!(drop_for_release(&state, &settled), Some(0));
+        assert_eq!(drop_for_release(&state, &settled).map(|(b, _)| b), Some(0));
         assert!(matches!(*state.lock().unwrap(), Bytes::Dropped));
         assert_eq!(q_bytes, unrelated + f_total);
 
@@ -5490,9 +5618,12 @@ mod tests {
         assert_eq!(q_bytes, unrelated);
 
         // Drain path does not reserve q.bytes and must not subtract f.total on release.
-        let drain_state = Mutex::new(Bytes::Reading);
+        let drain_state = Mutex::<Bytes>::new(Bytes::Reading);
         let drain_settled = Condvar::new();
-        assert_eq!(drop_for_release(&drain_state, &drain_settled), Some(0));
+        assert_eq!(
+            drop_for_release(&drain_state, &drain_settled).map(|(b, _)| b),
+            Some(0)
+        );
         let mut drain_q_bytes = unrelated;
         let kept_drain = settle_reading(&drain_state, &drain_settled, Bytes::Read(None, 0), f_total, true, |n| {
             drain_q_bytes = drain_q_bytes.saturating_sub(n);
@@ -5502,7 +5633,7 @@ mod tests {
 
         // Normal completion without release keeps the reservation until a later release.
         let mut normal_q_bytes = unrelated + f_total;
-        let normal_state = Mutex::new(Bytes::Reading);
+        let normal_state = Mutex::<Bytes>::new(Bytes::Reading);
         let normal_settled = Condvar::new();
         let kept_normal =
             settle_reading(&normal_state, &normal_settled, Bytes::Read(None, f_total), f_total, false, |n| {
@@ -5510,18 +5641,54 @@ mod tests {
             });
         assert!(kept_normal);
         assert_eq!(normal_q_bytes, unrelated + f_total);
-        let freed = drop_for_release(&normal_state, &normal_settled).expect("Read transitions to Dropped");
+        let (freed, _) =
+            drop_for_release(&normal_state, &normal_settled).expect("Read transitions to Dropped");
         normal_q_bytes = normal_q_bytes.saturating_sub(freed);
         assert_eq!(normal_q_bytes, unrelated);
     }
 
     #[test]
     fn drop_for_release_handles_waiting_and_is_idempotent_when_already_dropped() {
-        let state = Mutex::new(Bytes::Waiting);
+        let state = Mutex::<Bytes>::new(Bytes::Waiting);
         let settled = Condvar::new();
-        assert_eq!(drop_for_release(&state, &settled), Some(0));
+        assert_eq!(drop_for_release(&state, &settled).map(|(b, _)| b), Some(0));
         assert!(matches!(*state.lock().unwrap(), Bytes::Dropped));
-        assert_eq!(drop_for_release(&state, &settled), None);
+        assert!(drop_for_release(&state, &settled).is_none());
+    }
+
+    #[test]
+    fn drop_for_release_returns_resource_to_drop_outside_locks() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropProbe(std::sync::Arc<AtomicBool>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let dropped = std::sync::Arc::new(AtomicBool::new(false));
+        let state = Mutex::new(Bytes::Read(
+            Some(ReadUpload {
+                buffer: DropProbe(std::sync::Arc::clone(&dropped)),
+                offset: 64,
+                arena: Some(0),
+                pin: None,
+            }),
+            4096,
+        ));
+        let settled = Condvar::new();
+
+        let (freed, displaced) =
+            drop_for_release(&state, &settled).expect("Read transitions to Dropped");
+        assert_eq!(freed, 4096);
+        assert!(matches!(*state.lock().unwrap(), Bytes::Dropped));
+        assert!(
+            !dropped.load(Ordering::Relaxed),
+            "resource must stay alive until caller drops displaced Bytes"
+        );
+        drop(displaced);
+        assert!(dropped.load(Ordering::Relaxed));
     }
 }
 

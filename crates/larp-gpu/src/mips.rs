@@ -508,7 +508,7 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    // Before the lock: the thread that makes textures ahead is started by
+    // Before the lock: the worker pool that makes textures ahead is started by
     // the run's first call here, not under the locks at its first texture.
     ahead_thread();
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -523,8 +523,14 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 /// in the order queued.
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
-    /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    /// footprint of its bytes in `buffer`, plus upload ring arena & pin.
+    Upload {
+        into: Arc<Hosted>,
+        buffer: ID3D12Resource,
+        copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        arena: Option<usize>,
+        pin: Option<crate::staging::Pin>,
+    },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -533,7 +539,7 @@ pub(crate) enum Op {
     /// showing the handle are made again after them.
     Shows { handle: u64, hosted: Arc<Hosted> },
 }
-// SAFETY: D3D12 resources are free-threaded.
+// SAFETY: D3D12 resources are free-threaded, and `Pin` is Send.
 unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
@@ -543,7 +549,7 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 }
 
 /// Puts `ops` on the queue `queued` (under its lock) and hands the
-/// textures they copy into or show to the thread that makes them ahead
+/// textures they copy into or show to the worker pool that makes them ahead
 /// of the drain ([`ahead`]).
 fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
     let from = queued.len();
@@ -562,64 +568,66 @@ fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
     }
 }
 
-/// Places held for the thread that makes textures ahead.
+/// Maximum workers in the [`ahead`] mip texture pre-creation pool.
+const AHEAD_MAX_WORKERS: usize = 4;
+/// Places held in the queue of the workers that make textures ahead.
 const AHEAD_PLACES: usize = 16384;
 
-/// Has the thread `larp-mips-ahead` make `hosted`'s texture before the
+/// Has the `larp-mips-ahead` worker pool make `hosted`'s texture before the
 /// drain that sends its copies needs it, so the submitting thread finds it
-/// made (`Host::mips_send`). Does not wait for a place in the thread's
-/// queue, nor for the thread to make anything: with no place left
-/// (diagnostics builds count the missed queue slot), or no thread, the drain
+/// made (`Host::mips_send`). Does not wait for a place in the workers'
+/// queue, nor for a worker to make anything: with no place left
+/// (diagnostics builds count the missed queue slot), or no pool, the drain
 /// makes it as
-/// before. The hand-over itself is the channel's (`try_send`): it shares
-/// the channel's synchronization with the thread's receive and wakes the
-/// thread if it sleeps, so it is short, not free. It is sent as a `Weak`,
-/// so a texture let go before the thread reaches it is not made and lives
-/// no longer.
+/// before. The hand-over itself pushes onto a shared queue: it shares the
+/// queue mutex with workers' pops and wakes a sleeping worker, so it is
+/// short, not free. It is sent as a `Weak`, so a texture let go before a
+/// worker reaches it is not made and lives no longer.
 ///
 /// Lock order: called under the handles' lock and the queue's ([`OPS`]);
-/// the channel is used last and only for the hand-over. The thread takes
-/// neither the handles' lock nor the queue's: it holds no lock of this
-/// module while it makes a texture.
+/// the work queue mutex is leaf-only and used only for the hand-over. The
+/// workers take neither the handles' lock nor `OPS`: they hold no lock of
+/// this module while making a texture.
 fn ahead(hosted: &Arc<Hosted>) {
     if hosted.settled() {
         return;
     }
-    if let Some(send) = ahead_thread()
-        && let Err(std::sync::mpsc::TrySendError::Full(_)) = send.try_send(Arc::downgrade(hosted))
+    if let Some(queue) = ahead_thread()
+        && !queue.push(Arc::downgrade(hosted))
     {
         #[cfg(feature = "diagnostics")]
         AHEAD_NO_PLACE.fetch_add(1, Relaxed);
     }
 }
 
-/// The hand-over to the thread `larp-mips-ahead` ([`ahead`]), which the
+type AheadQueue = std::sync::Arc<crate::work_queue::WorkQueue<Weak<Hosted>>>;
+
+/// The hand-over to the `larp-mips-ahead` worker pool ([`ahead`]), which the
 /// first call starts: `None` when it could not be started. [`with_mips`]
 /// calls it ahead of the handles' lock, so the start (once a run) is paid
 /// by the run's first call into this module, with no lock of it held, and
-/// [`ahead`] finds the thread there.
-fn ahead_thread() -> Option<&'static std::sync::mpsc::SyncSender<Weak<Hosted>>> {
-    static THREAD: OnceLock<Option<std::sync::mpsc::SyncSender<Weak<Hosted>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::sync_channel::<Weak<Hosted>>(AHEAD_PLACES);
-        let work = move || {
-            crate::host::frame_thread();
-            for hosted in receive {
+/// [`ahead`] finds the pool there.
+fn ahead_thread() -> Option<&'static AheadQueue> {
+    static POOL: OnceLock<Option<AheadQueue>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = crate::work_queue::pool_workers(
+            crate::work_queue::available_parallelism(),
+            AHEAD_MAX_WORKERS,
+        );
+        crate::work_queue::spawn_pool(
+            "larp-mips-ahead",
+            workers,
+            Some(AHEAD_PLACES),
+            crate::host::frame_thread,
+            |hosted: Weak<Hosted>| {
                 make_ahead_of(&hosted, Hosted::settled, Hosted::make_ahead);
-            }
-        };
-        match std::thread::Builder::new().name("larp-mips-ahead".into()).spawn(work) {
-            Ok(_) => Some(send),
-            Err(e) => {
-                tracing::warn!("mip handles: no thread to make textures ahead, the drains make them: {e}");
-                None
-            }
-        }
-    });
-    thread.as_ref()
+            },
+        )
+    })
+    .as_ref()
 }
 
-/// Textures left to the drain because the queue of the thread that makes
+/// Textures left to the drain because the queue of the worker pool that makes
 /// them ahead had no place ([`ahead`]). Written under the queue's lock
 /// ([`OPS`]), so by one thread at a time; in diagnostics builds, for the drain
 /// line (`crate::texevents::DrainStats`).
@@ -632,7 +640,7 @@ pub(crate) fn ahead_no_place() -> u64 {
     AHEAD_NO_PLACE.load(Relaxed)
 }
 
-/// One texture for the thread that makes textures ahead: made with `make`
+/// One texture for the worker pool that makes textures ahead: made with `make`
 /// if it still lives and `settled` says none made it yet. Whether `make`
 /// ran.
 fn make_ahead_of<T>(item: &Weak<T>, settled: impl FnOnce(&T) -> bool, make: impl FnOnce(&T)) -> bool {
@@ -1356,6 +1364,21 @@ fn relocated(
     r
 }
 
+/// Places `footprint` at `total` aligned to [`PLACEMENT`] and returns the new
+/// upload end covering both `min_bytes` and `part_slice_bytes`.
+fn place_detile_part(
+    total: u64,
+    footprint: &mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: u32,
+    min_bytes: u64,
+) -> Option<u64> {
+    let aligned = total.checked_next_multiple_of(PLACEMENT)?;
+    let part_bytes = crate::texture::part_slice_bytes(footprint, rows)?.max(min_bytes);
+    let end = aligned.checked_add(part_bytes)?;
+    footprint.Offset = aligned;
+    Some(end)
+}
+
 /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
 /// range's image from `offset` (`bytes`) into upload memory, as uploads into
 /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
@@ -1433,15 +1456,17 @@ fn detile(
             d.misplaced = true;
             continue;
         };
-        total = total.next_multiple_of(PLACEMENT);
-        f.Offset = total;
-        total += n;
+        let Some(next_total) = place_detile_part(total, &mut f, rows, n) else {
+            d.misplaced = true;
+            continue;
+        };
+        total = next_total;
         parts.push((level, slice, sub, f, rows, row_bytes));
     }
     if parts.is_empty() {
         return d;
     }
-    let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
+    let Some(cut) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
         return d;
     };
@@ -1465,7 +1490,7 @@ fn detile(
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(r, bytes, cut.data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -1474,11 +1499,12 @@ fn detile(
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
                 // the detiling just now.
-                d.hashes.push(((level, slice), unsafe { piece_hash(data, &f, rows, row_bytes) }));
+                let hash = unsafe { piece_hash(cut.data, &f, rows, row_bytes) };
+                d.hashes.push(((level, slice), hash));
             }
             add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
             let mut f = f;
-            f.Offset += at;
+            f.Offset += cut.offset;
             copies.push((sub, f));
         }
         // The title's CPU reads level 0: a plain image of it, tight rows.
@@ -1493,8 +1519,14 @@ fn detile(
         }
     }
     if !copies.is_empty() {
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
-        d.base = data.wrapping_sub(at as usize).cast_const();
+        d.base = cut.data.wrapping_sub(cut.offset as usize).cast_const();
+        d.upload = Some(Op::Upload {
+            into: hosted.clone(),
+            buffer: cut.buffer,
+            copies,
+            arena: cut.arena,
+            pin: cut.pin,
+        });
     }
     d
 }
@@ -2093,9 +2125,11 @@ struct Unsent {
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    _pin: Option<crate::staging::Pin>,
 }
 // SAFETY: detiling finishes before publication. The upload allocation is
-// dedicated or cut from an append-only arena, and the card only reads it.
+// dedicated or kept alive in its arena by `_pin` until `Unsent` (and any
+// `Got::Upload` cloned from it) drops, and the card only reads it.
 unsafe impl Send for Unsent {}
 
 thread_local! {
@@ -2170,10 +2204,15 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                     )
                 });
             }
-            if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
+            if let Some(Op::Upload { buffer, copies, pin, .. }) = &d.upload
                 && let Some(loading) = record.loaded.as_mut()
             {
-                loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+                loading.unsent = Some(Unsent {
+                    buffer: buffer.clone(),
+                    base: d.base,
+                    copies: copies.clone(),
+                    _pin: pin.clone(),
+                });
             }
             ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
@@ -2462,7 +2501,7 @@ pub(crate) fn sent(handle: u64) {
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let _zone = larp_tracy::zone!("mips: a loaded level's image");
     enum Got {
-        Upload(ID3D12Resource, *const u8, Plan),
+        Upload(ID3D12Resource, *const u8, Option<crate::staging::Pin>, Plan),
         Card(Arc<Hosted>, Plan),
     }
     let got = with_mips(|m| {
@@ -2500,7 +2539,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                     });
                     return None;
                 }
-                Some(Got::Upload(u.buffer.clone(), u.base, plan))
+                Some(Got::Upload(u.buffer.clone(), u.base, u._pin.clone(), plan))
             }
             None if l.sent => Some(Got::Card(hosted, plan)),
             None => {
@@ -2510,12 +2549,12 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         }
     })?;
     let (hosted, plan) = match got {
-        Got::Upload(buffer, base, plan) => {
-            // SAFETY: the cloned resource keeps the mapping alive even if
-            // the handle is sent or released. The footprints name an
-            // immutable upload cut; the drain can read it concurrently.
+        Got::Upload(buffer, base, pin, plan) => {
+            // SAFETY: the cloned resource and pin keep the mapping and arena
+            // cut alive even if the handle is sent or released. The footprints
+            // name an immutable upload cut; the drain can read it concurrently.
             let bytes = unsafe { tight_upload(base, &plan.parts, plan.rows, plan.row_bytes) };
-            drop(buffer);
+            drop((buffer, pin));
             add(IMAGES_UPLOAD, 1);
             return Some(plan.image(bytes));
         }
@@ -2833,6 +2872,33 @@ mod upload_image_tests {
         let image = unsafe { tight(mapped.as_ptr(), &level, 2, 2) };
         assert_eq!(image, [11, 12, 13, 14, 21, 22, 23, 24]);
         assert_eq!(upload_footprints(&mut level, &copies[..1]), Err(2));
+    }
+
+    #[test]
+    fn detile_part_placement_covers_padded_last_row_and_rejects_overflow() {
+        let footprint = |offset, pitch, depth| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                RowPitch: pitch,
+                Depth: depth,
+                ..Default::default()
+            },
+        };
+        let mut one_by_one = footprint(99, 256, 1);
+        assert_eq!(place_detile_part(0, &mut one_by_one, 1, 4), Some(256));
+        assert_eq!(one_by_one.Offset, 0);
+
+        let mut tex_32 = footprint(0, 256, 1);
+        assert_eq!(place_detile_part(256, &mut tex_32, 32, 8_064), Some(512 + 8_192));
+        assert_eq!(tex_32.Offset, 512);
+
+        let mut overflow = footprint(7, u32::MAX, 2);
+        assert_eq!(place_detile_part(0, &mut overflow, u32::MAX, 4), None);
+        assert_eq!(overflow.Offset, 7);
+
+        let mut align_overflow = tex_32;
+        assert_eq!(place_detile_part(u64::MAX - 1, &mut align_overflow, 1, 4), None);
+        assert_eq!(place_detile_part(u64::MAX - 10, &mut align_overflow, 32, 8_064), None);
     }
 }
 
@@ -3169,7 +3235,7 @@ mod make_ahead_tests {
     #[test]
     fn skips_a_texture_let_go_or_already_settled() {
         let calls = Cell::new(0);
-        // Let go before the thread reached it: not upgraded, not made.
+        // Let go before a worker reached it: not upgraded, not made.
         let gone = Arc::downgrade(&Arc::new(1u32));
         assert!(!make_ahead_of(&gone, |_| false, |_| calls.set(calls.get() + 1)));
         let never: Weak<u32> = Weak::new();

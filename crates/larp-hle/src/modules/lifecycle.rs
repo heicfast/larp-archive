@@ -516,8 +516,10 @@ static ORDERLY_SHUTDOWN: Mutex<Vec<Box<dyn FnOnce() + Send>>> = Mutex::new(Vec::
 static ORDERLY_SHUTDOWN_RAN: AtomicBool = AtomicBool::new(false);
 
 /// Registers `hook` to run once when an orderly shutdown begins, before the
-/// process terminates. A hook runs on the thread that ends the title; keep
-/// it quick and non-panicking. Register before the title can end: a hook
+/// process terminates. A hook runs on the thread that ends the title, or on
+/// the thread Windows makes for Ctrl+C or a console close while other
+/// threads still run; keep it quick, lock-free toward the title's threads
+/// and non-panicking. Register before the title can end: a hook
 /// registered after the shutdown began never runs.
 pub fn on_orderly_shutdown(hook: Box<dyn FnOnce() + Send>) {
     ORDERLY_SHUTDOWN

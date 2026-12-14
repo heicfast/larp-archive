@@ -171,6 +171,27 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DS_LIGHTBAR",
     "LARP_DS_HAPTICS",
     "LARP_HAPTICS_GAIN_DB",
+    // Host-runtime fast-path optimizations and fence-wait detours (`perf_flags`):
+    // they alter host list scheduling, view mirroring, copy batching and heap
+    // table lookup caching, never a pipeline's description or translation.
+    "LARP_OPT_COPY_BATCH",
+    "LARP_OPT_VIEW_MIRROR",
+    "LARP_OPT_LIST_REUSE",
+    "LARP_OPT_RELEASE_HELD",
+    "LARP_OPT_FENCE_WAIT",
+    "LARP_FAST_HEAP_TABLES",
+    // Telemetry counters and periodic diagnostics (`shadow`, `sessionwatch`).
+    "LARP_OWNED_COPY_STATS",
+    "LARP_SESSION_WATCH",
+    // WDDM residency priority tagging (`residency`): only selects priority
+    // tiers on existing allocations; resource and PSO descriptions stay equal.
+    "LARP_RESIDENCY_PRIORITY",
+    "LARP_RESIDENCY_ALIAS_POOL",
+    // HLE working-set accounting (`xmem`) and movie-skip hooks (`bink`): never
+    // reach GPU pipeline creation or shader translation.
+    "LARP_TITLE_MEMORY",
+    "LARP_SKIP_INTRO",
+    "LARP_SKIP_BINK",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -1243,12 +1264,44 @@ mod tests {
             ("LARP_COPY_MEMO", "1"),
             ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "0"),
             ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "1"),
+            ("LARP_OPT_COPY_BATCH", "0"),
+            ("Larp_Opt_Copy_Batch", "1"),
+            ("LARP_OPT_VIEW_MIRROR", "0"),
+            ("LARP_OPT_VIEW_MIRROR", "1"),
+            ("LARP_OPT_LIST_REUSE", "0"),
+            ("LARP_OPT_LIST_REUSE", "1"),
+            ("LARP_OPT_RELEASE_HELD", "0"),
+            ("LARP_OPT_RELEASE_HELD", "1"),
+            ("LARP_OPT_FENCE_WAIT", "0"),
+            ("LARP_OPT_FENCE_WAIT", "1"),
+            ("LARP_FAST_HEAP_TABLES", "0"),
+            ("LARP_FAST_HEAP_TABLES", "1"),
+            ("LARP_OWNED_COPY_STATS", "0"),
+            ("LARP_OWNED_COPY_STATS", "1"),
+            ("LARP_SESSION_WATCH", "0"),
+            ("LARP_SESSION_WATCH", "1"),
+            ("LARP_RESIDENCY_PRIORITY", "0"),
+            ("LARP_RESIDENCY_PRIORITY", "1"),
+            ("LARP_RESIDENCY_ALIAS_POOL", "0"),
+            ("LARP_RESIDENCY_ALIAS_POOL", "1"),
+            ("LARP_TITLE_MEMORY", "process"),
+            ("LARP_TITLE_MEMORY", "title"),
+            ("LARP_SKIP_INTRO", "0"),
+            ("LARP_SKIP_INTRO", "1"),
+            ("LARP_SKIP_BINK", "0"),
+            ("LARP_SKIP_BINK", "all"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+        }
+        // Boundary check: longer prefix-sharing names and description switches still invalidate.
+        for longer in ["LARP_OPT_COPY_BATCH_2", "LARP_SESSION_WATCH_2", "LARP_SKIP_INTRO_2", "LARP_SAFE_MODE"] {
+            let mut changed = base.clone();
+            changed.env.extend(blob_env([(OsString::from(longer), OsString::from("1"))].into_iter()));
+            assert!(decode(&bytes, &changed.identity()).is_none(), "{longer} should change the identity");
         }
     }
 

@@ -544,18 +544,6 @@ mod sampler {
         format!("{:.1} / {:.1} GB", gb(used), gb(total))
     }
 
-    /// Available and total physical RAM, sampled only when the F9 panel refreshes.
-    fn physical_memory() -> Option<(u64, u64)> {
-        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-
-        // SAFETY: MEMORYSTATUSEX is plain data filled by the Win32 call.
-        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-        // SAFETY: dwLength is initialized to the exact structure size.
-        let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
-        ok.then_some((status.ullAvailPhys, status.ullTotalPhys))
-    }
-
     impl Sampler {
         fn panel(&self) -> Panel {
             // The title's frames: the last second's rate, large, and its
@@ -642,11 +630,11 @@ mod sampler {
             }
             // System physical RAM (used / installed), separate from the
             // process's committed private memory below.
-            if let Some((available, total)) = physical_memory() {
-                let used = total.saturating_sub(available);
+            if let Some(mem) = crate::host::physical_memory() {
+                let used = mem.total_bytes.saturating_sub(mem.available_bytes);
                 rows.push(line(
                     "RAM",
-                    memory_usage_text(used, total),
+                    memory_usage_text(used, mem.total_bytes),
                     Tone::Value,
                 ));
             }
@@ -691,7 +679,7 @@ mod sampler {
 
     #[cfg(test)]
     mod tests {
-        use super::{PresentCount, memory_usage_text, physical_memory};
+        use super::{PresentCount, memory_usage_text};
 
         #[test]
         fn memory_usage_text_shows_used_and_total_in_gib() {
@@ -701,10 +689,10 @@ mod sampler {
 
         #[test]
         fn physical_memory_reports_sane_totals() {
-            let (available, total) =
-                physical_memory().expect("GlobalMemoryStatusEx should report physical memory");
-            assert!(total > 0);
-            assert!(available <= total);
+            let mem = crate::host::physical_memory()
+                .expect("GlobalMemoryStatusEx should report physical memory");
+            assert!(mem.total_bytes > 0);
+            assert!(mem.available_bytes <= mem.total_bytes);
         }
 
         #[test]
