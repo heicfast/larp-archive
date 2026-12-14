@@ -2026,6 +2026,42 @@ fn trim_kept_in(mips: &Mutex<Option<Mips>>, pressure: crate::commit_pressure::Co
     }
 }
 
+/// Replaces the process-wide mip store with `textures` kept under `ceiling`,
+/// for isolated single-test child processes exercising `commit_pressure::note`
+/// -> [`trim_kept`] -> `crate::host::retire`.
+#[cfg(test)]
+pub(crate) fn test_seed_kept(ceiling: u64, textures: Vec<(u32, Arc<Hosted>, u64)>) {
+    let mut store = Store { limit: ceiling, ceiling, looked: Some(crate::frame::current()), ..Store::default() };
+    for (id, hosted, bytes) in textures {
+        store.tick += 1;
+        let name = Name { path: id, index: id, first: 0 };
+        store.by_name.insert(
+            name,
+            Stored { hosted, key: [0; 14], users: 0, since: store.tick, bytes, hashes: None },
+        );
+        store.kept.insert(store.tick, name);
+        store.kept_bytes += bytes;
+    }
+    let mut mips = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    *mips = Some(Mips { store, ..Mips::default() });
+}
+
+/// Returns clones of the `ID3D12Resource`s currently kept in the process-wide
+/// mip store, in kept order.
+#[cfg(test)]
+pub(crate) fn test_kept_resources() -> Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    let mips = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = mips.as_ref() else { return Vec::new() };
+    m.store.kept.values().filter_map(|name| m.store.by_name.get(name)?.hosted.test_resource()).collect()
+}
+
+/// Clears the process-wide mip store so no test textures outlive a test device.
+#[cfg(test)]
+pub(crate) fn test_clear_kept() {
+    let mut mips = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    *mips = None;
+}
+
 /// The latest title frame checked by a submission, plus one. Zero means
 /// no submission has checked the store yet.
 static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);

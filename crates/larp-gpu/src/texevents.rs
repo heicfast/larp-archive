@@ -595,6 +595,23 @@ impl Hosted {
         Arc::new(Hosted::described(D3D12_RESOURCE_DESC::default(), [0; 14], MIP_HANDLE))
     }
 
+    /// A mip handle's texture already placed on a test device, for isolated
+    /// hardware tests of `crate::mips` and `crate::host::retire`: dropping it
+    /// balances the alive counters and retires `texture` through
+    /// `crate::host::retire`.
+    #[cfg(test)]
+    pub(crate) fn with_test_texture(texture: ID3D12Resource, bytes: u64) -> Arc<Hosted> {
+        let hosted = Hosted::described(D3D12_RESOURCE_DESC::default(), [0; 14], MIP_HANDLE);
+        hosted.count_made(bytes, None);
+        let _ = hosted.made.set(Some((texture, bytes)));
+        Arc::new(hosted)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_resource(&self) -> Option<ID3D12Resource> {
+        self.made.get()?.as_ref().map(|(tex, _)| tex.clone())
+    }
+
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
     /// not made yet. `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
