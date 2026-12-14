@@ -15,6 +15,9 @@
 //!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes.
 //!   With `LARP_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
 //!   zooms and the buttons press what they press in play
+//! - `F11`: analog trigger keys for minigames that want a trigger held part of the
+//!   way (the safe drill): the move right / left keys raise and lower the left
+//!   trigger, the D-pad up / down keys the right one, and each stays where it is left
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -297,6 +300,123 @@ const MAP_HINT_MAX_AGE_US: u64 = 50_000;
 
 pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Analog trigger keys, `F11` (off at each start), for minigames that want
+/// a trigger held part of the way, such as the safe drill, which wants both
+/// triggers held at different pressures. While on, each trigger is a level
+/// that stays where it is left: the move right / move left keys (every key or
+/// mouse button bound to them) raise and lower the left trigger, the D-pad
+/// up / down keys the right one. Those keys then move no stick and press no
+/// D-pad, and the mouse buttons press no trigger. `F11` again: off, both
+/// levels back to zero.
+static ANALOG_TRIGGERS: AtomicBool = AtomicBool::new(false);
+/// How long a held key takes to move a trigger all the way, from released to
+/// fully pressed or back.
+const ANALOG_TRIGGER_SWING_MS: f32 = 800.0;
+
+/// The two levels of the analog trigger keys, and when they were last moved.
+struct TriggerLevels {
+    left: f32,
+    right: f32,
+    last: Option<Instant>,
+}
+
+const TRIGGERS_RELEASED: TriggerLevels = TriggerLevels { left: 0.0, right: 0.0, last: None };
+static TRIGGER_LEVELS: Mutex<TriggerLevels> = Mutex::new(TRIGGERS_RELEASED);
+
+/// `level` moved for `dt` seconds towards fully pressed (`dir` 1) or released
+/// (-1), a whole way taking `swing_ms`; `dir` 0 leaves it where it is.
+fn move_trigger_level(level: f32, dir: i32, dt: f32, swing_ms: f32) -> f32 {
+    (level + dir.signum() as f32 * dt * 1000.0 / swing_ms).clamp(0.0, 1.0)
+}
+
+/// Which way the held keys move the (left, right) trigger levels: 1 up,
+/// -1 down, 0 neither (no key, or both of a pair).
+fn analog_trigger_dirs(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (i32, i32) {
+    let dpad = |bit: u32| {
+        cfg.buttons.iter().any(|&(vk, b)| b == bit && bound_vk_held(keys, mb, vk))
+    };
+    let pair = |up: bool, down: bool| i32::from(up) - i32::from(down);
+    let left = pair(
+        any_bound_vk_held(keys, mb, &cfg.move_right),
+        any_bound_vk_held(keys, mb, &cfg.move_left),
+    );
+    (left, pair(dpad(UP), dpad(DOWN)))
+}
+
+/// The (left, right) levels after a poll at `now` whose keys move them
+/// `dirs` ([`analog_trigger_dirs`]).
+fn step_trigger_levels(s: &mut TriggerLevels, dirs: (i32, i32), now: Instant, swing_ms: f32) -> (f32, f32) {
+    // After a long gap (focus lost, a stall) a level moves at most 0.1 s worth.
+    let dt = s.last.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32()).min(0.1);
+    s.last = Some(now);
+    s.left = move_trigger_level(s.left, dirs.0, dt, swing_ms);
+    s.right = move_trigger_level(s.right, dirs.1, dt, swing_ms);
+    (s.left, s.right)
+}
+
+/// Clear both levels and the poll clock without changing whether F11 is on.
+fn reset_trigger_levels(s: &mut TriggerLevels) {
+    s.left = 0.0;
+    s.right = 0.0;
+    s.last = None;
+}
+
+/// Reset levels after focus loss, deactivation or window destruction.
+fn reset_analog_trigger_levels() {
+    let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+    reset_trigger_levels(&mut s);
+}
+
+/// Toggle F11 and reset both levels. Production callers hold `TRIGGER_LEVELS`
+/// so the mode change and a poll's output override are serialized together.
+fn toggle_analog_trigger_state(s: &mut TriggerLevels, enabled: &AtomicBool) -> bool {
+    let on = !enabled.load(Ordering::Relaxed);
+    enabled.store(on, Ordering::Relaxed);
+    reset_trigger_levels(s);
+    on
+}
+
+/// Apply one analog-trigger poll after rechecking whether F11 is enabled.
+///
+/// Production callers hold `TRIGGER_LEVELS` across the check and this call,
+/// so a poll that waited behind a disable cannot override normal input.
+fn apply_analog_trigger_override(
+    s: &mut TriggerLevels,
+    enabled: bool,
+    dirs: (i32, i32),
+    now: Instant,
+    buttons: &mut u32,
+    left_x: &mut f32,
+    left_trigger: &mut f32,
+    right_trigger: &mut f32,
+) {
+    if !enabled {
+        return;
+    }
+    let (left, right) = step_trigger_levels(s, dirs, now, ANALOG_TRIGGER_SWING_MS);
+    *buttons &= !(UP | DOWN);
+    *left_x = 0.0;
+    *left_trigger = left;
+    *right_trigger = right;
+}
+
+/// `F11`: the analog trigger keys on or off; both levels start again from zero.
+fn toggle_analog_triggers() -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_OK};
+    let on = {
+        let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+        toggle_analog_trigger_state(&mut s, &ANALOG_TRIGGERS)
+    };
+    // A sound tells on from off: nothing on screen does.
+    // SAFETY: plays a system sound asynchronously; no pointers.
+    unsafe {
+        MessageBeep(if on { MB_ICONASTERISK } else { MB_OK });
+    }
+    tracing::info!(on, "mouse: analog trigger keys toggled (F11)");
+    on
 }
 
 pub(crate) const MIN_SENS: f32 = 0.05;
@@ -3300,6 +3420,29 @@ pub fn handle_window_message(
     if pad_cursor::handle(hwnd, message, wparam, lparam) {
         return true;
     }
+
+    // Clear analog levels for the owning window even when KB+M was disabled
+    // before its focus or teardown message arrived.
+    let loses_owning_focus = match message {
+        wm::WM_KILLFOCUS => owns_window_focus(capture_hwnd(), raw_input_hwnd(), target),
+        wm::WM_ACTIVATE if (wparam & 0xFFFF) == 0 => {
+            owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
+        }
+        wm::WM_DESTROY | wm::WM_NCDESTROY => {
+            let cap = capture_hwnd();
+            target != 0
+                && if cap != 0 {
+                    cap == target
+                } else {
+                    cleared_raw_target || owns_window_focus(0, raw_input_hwnd(), target)
+                }
+        }
+        _ => false,
+    };
+    if loses_owning_focus {
+        reset_analog_trigger_levels();
+    }
+
     if !mnk_enabled() {
         if owns_capture(target) {
             FOCUS_RELEASED.store(false, Ordering::Relaxed);
@@ -3605,7 +3748,7 @@ pub fn handle_window_message(
         wm::WM_KEYDOWN => {
             // F10 releases mouse capture cleanly (and re-captures on close); F5 toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
-            // and '[' / ']' adjust look sensitivity live.
+            // F11 toggles the analog trigger keys, and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
             if wparam == 0x79 /* VK_F10 */ {
                 if owns_capture(target) && !menu_open {
@@ -3631,6 +3774,9 @@ pub fn handle_window_message(
                         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                         return true;
                     }
+                } else if wparam == 0x7A /* VK_F11 */ {
+                    toggle_analog_triggers();
+                    return true;
                 } else if wparam == 0x77 /* VK_F8 */
                     && crate::vehicle::auto_center_hook_active()
                 {
@@ -4753,6 +4899,24 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         );
     }
 
+    // Analog trigger keys (F11): serialize the enabled check and output
+    // override with the toggle/reset so a stale poll cannot consume movement.
+    if ANALOG_TRIGGERS.load(Ordering::Relaxed) {
+        let dirs = analog_trigger_dirs(&cfg, keys, mb);
+        let mut levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+        let enabled = ANALOG_TRIGGERS.load(Ordering::Relaxed);
+        apply_analog_trigger_override(
+            &mut levels,
+            enabled,
+            dirs,
+            Instant::now(),
+            &mut buttons,
+            &mut left_x,
+            &mut left_trigger,
+            &mut right_trigger,
+        );
+    }
+
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
     // LB, RB and the triggers.
     let map = crate::mapmouse::pad();
@@ -5677,6 +5841,260 @@ mod tests {
         let (x, y) = walk_stick(0.0, -1.0, 0.4);
         assert!(x.abs() < 1e-6 && (y + 0.4).abs() < 1e-6);
         assert_eq!(walk_stick(0.0, 0.0, 0.4), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_trigger_level_moves_at_the_swing_rate_and_stays_where_it_is_left() {
+        // An 800 ms swing: a key held 0.4 s takes a released trigger half way.
+        assert!((move_trigger_level(0.0, 1, 0.4, 800.0) - 0.5).abs() < 1e-6);
+        assert!((move_trigger_level(0.5, -1, 0.2, 800.0) - 0.25).abs() < 1e-6);
+        // Never past fully pressed, never below released.
+        assert_eq!(move_trigger_level(0.9, 1, 0.4, 800.0), 1.0);
+        assert_eq!(move_trigger_level(0.1, -1, 0.4, 800.0), 0.0);
+        // No key held: the level stays where it was left.
+        assert_eq!(move_trigger_level(0.37, 0, 0.5, 800.0), 0.37);
+    }
+
+    #[test]
+    fn analog_trigger_keys_follow_the_move_and_dpad_bindings() {
+        let dirs = |cfg: &Bindings, held: &[u8]| {
+            let keys: Vec<KeyState> = held.iter().map(|&vk| ks(vk)).collect();
+            analog_trigger_dirs(cfg, &keys, 0)
+        };
+        let cfg = build_bindings(&HashMap::new());
+        assert_eq!(dirs(&cfg, &[b'D']), (1, 0));
+        assert_eq!(dirs(&cfg, &[b'A']), (-1, 0));
+        assert_eq!(dirs(&cfg, &[0x26]), (0, 1)); // Up
+        assert_eq!(dirs(&cfg, &[0x28]), (0, -1)); // Down
+        // Both keys of a pair cancel out; other keys move nothing.
+        assert_eq!(dirs(&cfg, &[b'A', b'D']), (0, 0));
+        assert_eq!(dirs(&cfg, &[b'W', b'S', 0x25, 0x27]), (0, 0));
+        // No key: nothing moves (and none is reported while the window lacks
+        // the focus: `keys()` is empty then).
+        assert_eq!(dirs(&cfg, &[]), (0, 0));
+        // The two pairs at once, each its own way; one pair cancelled while
+        // the other moves.
+        assert_eq!(dirs(&cfg, &[b'D', 0x26]), (1, 1));
+        assert_eq!(dirs(&cfg, &[b'A', 0x28]), (-1, -1));
+        assert_eq!(dirs(&cfg, &[b'D', 0x28]), (1, -1));
+        assert_eq!(dirs(&cfg, &[b'A', b'D', 0x26]), (0, 1));
+        assert_eq!(dirs(&cfg, &[b'D', 0x26, 0x28]), (1, 0));
+        // Rebound keys move the levels instead.
+        let rebound = "move_left = J\nmove_right = L\ndpad_up = I\ndpad_down = K\n";
+        let cfg = build_bindings(&parse_ini_text(rebound));
+        assert_eq!(dirs(&cfg, &[b'L', b'I']), (1, 1));
+        assert_eq!(dirs(&cfg, &[b'J', b'K']), (-1, -1));
+        assert_eq!(dirs(&cfg, &[b'D', 0x26]), (0, 0));
+        // A D-pad direction bound to a mouse button: that button moves the
+        // right level.
+        let cfg = build_bindings(&parse_ini_text("dpad_up = Mouse4\n"));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], MB_X1), (0, 1));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], 0), (0, 0));
+        // A movement direction bound to a mouse button: that button moves the
+        // left level, as on the D-pad side.
+        let cfg = build_bindings(&parse_ini_text("move_right = Mouse4\n"));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], MB_X1), (1, 0));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], 0), (0, 0));
+        assert_eq!(dirs(&cfg, &[b'D']), (0, 0));
+        assert_eq!(analog_trigger_dirs(&cfg, &[ks(b'A')], MB_X1), (0, 0));
+        // Every key listed for a direction moves it; an unbound one, nothing.
+        let cfg = build_bindings(&parse_ini_text("move_left = A, NUM4\nmove_right = none\n"));
+        assert_eq!(dirs(&cfg, &[0x64]), (-1, 0)); // NUM4
+        assert_eq!(dirs(&cfg, &[b'A']), (-1, 0));
+        assert_eq!(dirs(&cfg, &[b'D']), (0, 0));
+    }
+
+    #[test]
+    fn trigger_levels_ramp_on_their_own_and_stay_while_no_key_moves_them() {
+        let close = |got: f32, want: f32| assert!((got - want).abs() < 1e-4, "{got} != {want}");
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut s = TRIGGERS_RELEASED;
+        // The first poll only starts the clock.
+        assert_eq!(step_trigger_levels(&mut s, (1, 1), at(0), 800.0), (0.0, 0.0));
+        // Both pairs held: each level rises at the swing rate (an 800 ms
+        // swing, 100 ms polls: an eighth a poll).
+        for ms in [100, 200, 300, 400] {
+            step_trigger_levels(&mut s, (1, 1), at(ms), 800.0);
+        }
+        close(s.left, 0.5);
+        close(s.right, 0.5);
+        // Both keys of the left pair held: it stays, the right one goes on.
+        step_trigger_levels(&mut s, (0, 1), at(500), 800.0);
+        close(s.left, 0.5);
+        close(s.right, 0.625);
+        // Opposite ways at once.
+        step_trigger_levels(&mut s, (1, -1), at(600), 800.0);
+        close(s.left, 0.625);
+        close(s.right, 0.5);
+        // No key (as while the window lacks the focus): both stay where they
+        // were left, however long that lasts.
+        step_trigger_levels(&mut s, (0, 0), at(60_600), 800.0);
+        close(s.left, 0.625);
+        close(s.right, 0.5);
+        // A key held again after such a gap moves its level 0.1 s worth at
+        // most.
+        step_trigger_levels(&mut s, (1, 0), at(120_600), 800.0);
+        close(s.left, 0.75);
+        close(s.right, 0.5);
+        // Released and fully pressed are the ends.
+        for ms in (120_700..=122_000).step_by(100) {
+            step_trigger_levels(&mut s, (1, -1), at(ms), 800.0);
+        }
+        assert_eq!((s.left, s.right), (1.0, 0.0));
+    }
+
+    #[test]
+    fn reset_trigger_levels_releases_both_and_clears_clock() {
+        let now = Instant::now();
+        let mut levels = TriggerLevels {
+            left: 0.625,
+            right: 0.5,
+            last: Some(now),
+        };
+
+        reset_trigger_levels(&mut levels);
+        assert_eq!((levels.left, levels.right), (0.0, 0.0));
+        assert_eq!(levels.last, None);
+        // The next neutral poll starts a fresh clock and cannot restore a held level.
+        assert_eq!(
+            step_trigger_levels(
+                &mut levels,
+                (0, 0),
+                now + std::time::Duration::from_secs(5),
+                800.0
+            ),
+            (0.0, 0.0)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn owning_window_focus_and_teardown_messages_reset_analog_trigger_levels() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const OWNER: usize = 0x5A01;
+        const OTHER: usize = 0x5A02;
+        let owner = OWNER as windows_sys::Win32::Foundation::HWND;
+        let other = OTHER as windows_sys::Win32::Foundation::HWND;
+        let seed_levels = || {
+            ANALOG_TRIGGERS.store(true, Ordering::Relaxed);
+            let mut levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+            levels.left = 0.625;
+            levels.right = 0.5;
+            levels.last = Some(Instant::now());
+        };
+        let assert_released = || {
+            let levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!((levels.left, levels.right), (0.0, 0.0));
+            assert_eq!(levels.last, None);
+            assert!(ANALOG_TRIGGERS.load(Ordering::Relaxed));
+        };
+
+        assert!(set_capture(owner, true));
+        seed_levels();
+        // A background window losing focus must not reset the presenter's levels.
+        assert!(!handle_window_message(other, wm::WM_KILLFOCUS, 0, 0));
+        {
+            let levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!((levels.left, levels.right), (0.625, 0.5));
+            assert!(levels.last.is_some());
+        }
+        assert!(!handle_window_message(owner, wm::WM_KILLFOCUS, 0, 0));
+        assert_released();
+
+        assert!(set_capture(owner, true));
+        seed_levels();
+        assert!(!handle_window_message(
+            owner,
+            wm::WM_ACTIVATE,
+            wm::WA_INACTIVE as usize,
+            0
+        ));
+        assert_released();
+
+        // The disabled-KB+M fast path must not bypass the trigger reset.
+        assert!(set_capture(owner, true));
+        seed_levels();
+        MNK_LIVE_ENABLED.store(false, Ordering::Relaxed);
+        assert!(!handle_window_message(owner, wm::WM_KILLFOCUS, 0, 0));
+        assert_released();
+        MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
+
+        assert!(set_capture(owner, true));
+        seed_levels();
+        assert!(!handle_window_message(owner, wm::WM_DESTROY, 0, 0));
+        assert_released();
+    }
+
+    #[test]
+    fn analog_trigger_poll_rechecks_enabled_before_overriding_pad_input() {
+        let now = Instant::now();
+        let state = Mutex::new(TriggerLevels {
+            left: 0.625,
+            right: 0.5,
+            last: Some(now),
+        });
+        let enabled = AtomicBool::new(true);
+
+        // Model the stale fast-path read, then F11 taking TRIGGER_LEVELS first.
+        let enabled_before_lock = enabled.load(Ordering::Relaxed);
+        assert!(enabled_before_lock);
+        {
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!toggle_analog_trigger_state(&mut s, &enabled));
+            assert_eq!((s.left, s.right), (0.0, 0.0));
+            assert_eq!(s.last, None);
+        }
+
+        let mut buttons = UP | DOWN | A;
+        let mut left_x = 0.5;
+        let mut left_trigger = 0.25;
+        let mut right_trigger = 0.75;
+        {
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            let enabled_after_lock = enabled.load(Ordering::Relaxed);
+            apply_analog_trigger_override(
+                &mut s,
+                enabled_after_lock,
+                (1, -1),
+                now + std::time::Duration::from_millis(100),
+                &mut buttons,
+                &mut left_x,
+                &mut left_trigger,
+                &mut right_trigger,
+            );
+        }
+        assert_eq!(buttons, UP | DOWN | A);
+        assert_eq!(left_x, 0.5);
+        assert_eq!((left_trigger, right_trigger), (0.25, 0.75));
+
+        // Positive control: toggling back on restores the analog mapping.
+        {
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(toggle_analog_trigger_state(&mut s, &enabled));
+            s.last = Some(now);
+            apply_analog_trigger_override(
+                &mut s,
+                enabled.load(Ordering::Relaxed),
+                (1, -1),
+                now + std::time::Duration::from_millis(100),
+                &mut buttons,
+                &mut left_x,
+                &mut left_trigger,
+                &mut right_trigger,
+            );
+        }
+        assert_eq!(buttons, A);
+        assert_eq!(left_x, 0.0);
+        assert!((left_trigger - 0.125).abs() < 1e-4);
+        assert_eq!(right_trigger, 0.0);
     }
 
     #[test]
@@ -6880,6 +7298,8 @@ mod tests {
         right_stick_mouse_active: bool,
         raw_motion: u64,
         wheel_accum: i32,
+        analog_triggers: bool,
+        trigger_levels: (f32, f32, Option<Instant>),
     }
 
     #[cfg(windows)]
@@ -6890,6 +7310,13 @@ mod tests {
                 larp_gpu::on_presenter_message(Some(handle_window_message))
             } else {
                 None
+            };
+            let analog_triggers = ANALOG_TRIGGERS.swap(false, Ordering::Relaxed);
+            let trigger_levels = {
+                let mut levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+                let saved = (levels.left, levels.right, levels.last);
+                reset_trigger_levels(&mut levels);
+                saved
             };
             let saved = Self {
                 prev_presenter_handler,
@@ -6914,6 +7341,8 @@ mod tests {
                 right_stick_mouse_active: RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed),
                 raw_motion: RAW_MOTION.load(Ordering::Relaxed),
                 wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
+                analog_triggers,
+                trigger_levels,
             };
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
@@ -6965,6 +7394,14 @@ mod tests {
             RIGHT_STICK_MOUSE_ACTIVE.store(self.right_stick_mouse_active, Ordering::Relaxed);
             RAW_MOTION.store(self.raw_motion, Ordering::Relaxed);
             WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
+            {
+                let mut levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+                let (left, right, last) = self.trigger_levels;
+                levels.left = left;
+                levels.right = right;
+                levels.last = last;
+            }
+            ANALOG_TRIGGERS.store(self.analog_triggers, Ordering::Relaxed);
         }
     }
 
