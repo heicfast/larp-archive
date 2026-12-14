@@ -407,6 +407,11 @@ fn main() -> Result<()> {
                 if previous_crash {
                     plan = plan.from_previous_crash(safe_asked);
                 }
+                let optiscaler = fgtools::found()
+                    .optiscaler
+                    .as_ref()
+                    .and_then(|(dll, ini)| safe_mode::OptiScalerBeside::of(dll, ini.as_ref()));
+                plan = plan.with_optiscaler(optiscaler);
                 safe_mode::apply(&plan);
                 (plan.console, plan.stream_budget, plan.card_budget)
             } else {
