@@ -824,18 +824,21 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// The title's budgets are sized for a console's memory and
 /// it asks the system nothing, so on an 8 GB card the unasked-for budget
 /// streams past what the card can hold beside the title's other memory
-/// and the layer's own heaps; a third leaves that memory its room while
-/// staying near the 2500 MB the setup guide recommends there.
+/// and the layer's own heaps. The room is the process budget, capped by
+/// the dedicated memory on a discrete card and the system budget on UMA.
+/// A discrete card's share is that room less [`DISCRETE_REST`], which
+/// leaves the title's other memory and the layer's heaps a fixed amount
+/// rather than a part that shrinks with the card, so the share grows by
+/// all the room a card has beyond that rest. On UMA the share is a third,
+/// as the system's other memory comes out of the same budget.
 ///
-/// The third is held at [`AUTO_FLOOR`] at least: on a 6 GB card (a process
-/// budget of about 5.1 GB) it is about 1.7 GB, and the title cannot fit
-/// what it must show in that. It retries the refused loads without end
-/// (50 to 125 million refusals a minute on an RTX 3060 Laptop 6 GB, #3080),
-/// which burns the CPU and leaves roads, faces and lights unloaded, and
-/// the run then ends at `larp-image+0x2279daa`. The same card at 2200 and
-/// 2500 MB ran 14 and 31 minutes without that crash, with the card's use
-/// past its budget by some hundreds of MB, which the system places in the
-/// PC's memory. [`lower_budget`] still only ever lowers.
+/// The share is held at [`AUTO_FLOOR`] at least: on a 6 GB card (a process
+/// budget of about 5.1 GB) the room less the rest is about 1.1 GB, and the
+/// title cannot fit what it must show in that. It then retries the refused
+/// loads without end, which burns the CPU, leaves roads, faces and lights
+/// unloaded and ends in a crash. At the floor the card's use can pass its
+/// budget by some hundreds of MB, which the system places in the PC's
+/// memory. [`lower_budget`] still only ever lowers.
 fn auto_stream_budget_for_adapter(
     figures: Option<crate::cardmem::Figures>,
     dedicated: u64,
@@ -853,17 +856,27 @@ fn auto_stream_budget_for_adapter(
     if limit == 0 || limit >= (10 << 30) {
         return 0;
     }
-    let third = (figures.budget.min(limit) / 3) & !0xFFFF;
+    let room = figures.budget.min(limit);
+    let third = (room / 3) & !0xFFFF;
     // Keep the discrete policy. On UMA even a sub-page share needs the
     // floor, since returning zero would leave the entire title pool intact.
     if !uma && third == 0 {
         return 0;
     }
-    third.max(AUTO_FLOOR)
+    let share = if uma {
+        third
+    } else {
+        room.saturating_sub(DISCRETE_REST) & !0xFFFF
+    };
+    share.max(AUTO_FLOOR)
 }
 
 /// The least automatic pool budget (a multiple of 64 KiB).
 const AUTO_FLOOR: u64 = 2400 << 20;
+
+/// What a discrete card's automatic budget leaves of the room: the title's
+/// memory outside the pool, the layer's own heaps and a reserve.
+const DISCRETE_REST: u64 = 4 << 30;
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
@@ -929,12 +942,24 @@ fn lower_budget() {
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
     let Some(asked) = lower_pool_budget(own, asked) else {
-        tracing::warn!(
-            asked_mb = asked >> 20,
-            title_mb = own >> 20,
-            "streamed memory: the budget asked for ({}) is not below the title's, which stays",
-            source
-        );
+        // Only a launch option that cannot take effect is worth a warning;
+        // an automatic share at or above the title's pool is expected on
+        // cards with the room for it.
+        if from == BUDGET_ASKED {
+            tracing::warn!(
+                asked_mb = asked >> 20,
+                title_mb = own >> 20,
+                "streamed memory: the budget asked for ({}) is not below the title's, which stays",
+                source
+            );
+        } else {
+            tracing::info!(
+                asked_mb = asked >> 20,
+                title_mb = own >> 20,
+                "streamed memory: the budget asked for ({}) is not below the title's, which stays",
+                source
+            );
+        }
         return;
     };
     let mut categories = [[0u64; 2]; CATEGORIES];
@@ -3328,10 +3353,89 @@ mod tests {
         assert_eq!(discrete(0, 8 << 30), 0);
         assert_eq!(discrete(10 << 30, 8 << 30), 0);
         assert_eq!(discrete(16 << 30, 4 << 30), 0);
-        assert_eq!(discrete(8 << 30, 9 << 30), 43_690 << 16);
-        assert_eq!(discrete(9 << 30, 8 << 30), 43_690 << 16);
+        // 8 GiB of room, the lesser of the two, less the 4 GiB rest.
+        assert_eq!(discrete(8 << 30, 9 << 30), 4 << 30);
+        assert_eq!(discrete(9 << 30, 8 << 30), 4 << 30);
         assert_eq!(discrete(6 << 30, 5226 << 20), AUTO_FLOOR);
         assert_eq!(AUTO_FLOOR & 0xFFFF, 0);
+    }
+
+    #[test]
+    fn discrete_budget_is_the_room_less_the_rest() {
+        const MIB: u64 = 1 << 20;
+        let discrete = |dedicated: u64, budget: u64| {
+            auto_stream_budget_for_adapter(
+                sample(9 << 30, budget * MIB),
+                dedicated * MIB,
+                Some(false),
+            )
+        };
+        // The room is the lesser of the budget and the dedicated memory;
+        // 4,096 MiB of it stays for the rest.
+        assert_eq!(discrete(7_956, 7_188), (7_188 - 4_096) * MIB);
+        assert_eq!(discrete(7_956, 6_500), (6_500 - 4_096) * MIB);
+        assert_eq!(discrete(7_956, 7_956), (7_956 - 4_096) * MIB);
+        assert_eq!(discrete(7_956, 9_000), (7_956 - 4_096) * MIB);
+        // 6,496 - 4,096 is the floor itself; less room keeps the floor.
+        assert_eq!(discrete(7_956, 6_496), AUTO_FLOOR);
+        assert_eq!(discrete(6_144, 5_226), AUTO_FLOOR);
+        assert_eq!(discrete(4_096, 3_600), AUTO_FLOOR);
+        // Just under the 10 GiB gate the share can exceed a title's pool,
+        // which then stays, and still lowers a larger one.
+        let share = discrete(10_200, 9_100);
+        assert_eq!(share, (9_100 - 4_096) * MIB);
+        assert_eq!(lower_pool_budget(4_000 * MIB, share), None);
+        assert_eq!(lower_pool_budget(6_000 * MIB, share), Some(share));
+        // Unaligned OS budgets round down to whole 64 KiB pages.
+        let raw = |dedicated_bytes: u64, budget_bytes: u64| {
+            auto_stream_budget_for_adapter(
+                sample(9 << 30, budget_bytes),
+                dedicated_bytes,
+                Some(false),
+            )
+        };
+        assert_eq!(raw(7_956 * MIB, 7_188 * MIB + 0x1234), (7_188 - 4_096) * MIB);
+        assert_eq!(raw(7_956 * MIB, 7_188 * MIB + 0xFFFF), (7_188 - 4_096) * MIB);
+        assert_eq!(
+            raw(7_956 * MIB, 7_188 * MIB + 0x10000),
+            (7_188 - 4_096) * MIB + 0x10000
+        );
+    }
+
+    #[test]
+    fn discrete_budget_under_the_gate_never_falls_below_a_third_or_the_floor() {
+        const STEP: u64 = 64 << 20;
+        let discrete = |dedicated: u64, budget: u64| {
+            auto_stream_budget_for_adapter(sample(9 << 30, budget), dedicated, Some(false))
+        };
+        let mut previous = 0;
+        for room in (1..(10 << 30) / STEP).map(|i| i * STEP) {
+            let least = ((room / 3) & !0xFFFF).max(AUTO_FLOOR);
+            // The room set by both figures, by the budget, and by the card.
+            let shares = [
+                discrete(room, room),
+                discrete((10 << 30) - STEP, room),
+                discrete(room, 16 << 30),
+            ];
+            for asked in shares {
+                assert!(asked >= least, "room = {room}: {asked} below {least}");
+                assert_eq!(
+                    asked & 0xFFFF,
+                    0,
+                    "room = {room}: {asked} not whole 64 KiB pages"
+                );
+                assert_eq!(
+                    asked, shares[0],
+                    "room = {room}: the share depends on the room alone"
+                );
+            }
+            assert!(
+                shares[0] >= previous,
+                "room = {room}: {} below {previous}",
+                shares[0]
+            );
+            previous = shares[0];
+        }
     }
 
     #[test]

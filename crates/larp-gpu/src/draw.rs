@@ -7296,7 +7296,7 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k), entry_kind(e))) {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
@@ -7457,7 +7457,7 @@ impl State {
     ) {
         use crate::tablefill::{self, N};
         let found = if was_bytes {
-            bytes_word(list, host, handle)
+            bytes_word(list, host, handle, entry_kind(old))
         } else {
             self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None)
                 .filter(|e| e.own == Own::of(old))
@@ -8221,8 +8221,9 @@ impl State {
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
         // A stencil quad begins the radar background group. Identify its
         // geometry as well as its shader, since menus use the same shader.
-        if pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f") {
-            self.hud_radar_group = (|| {
+        let stencil_quad = pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f");
+        let stencil_radar = if stencil_quad {
+            (|| {
                 let Root::Table(table) = self.roots_ref(false).first()? else { return None };
                 let View::Constant(address, 768) = crate::descriptor::view(*table)? else { return None };
                 let mut bytes = [0u8; 16];
@@ -8230,8 +8231,10 @@ impl State {
                 let x = f32::from_le_bytes(bytes[..4].try_into().ok()?);
                 let translation = f32::from_le_bytes(bytes[12..].try_into().ok()?);
                 Some((x - 0.3229167).abs() < 0.0001 && (translation + 0.97083336).abs() < 0.0001)
-            })().is_some_and(|matched| matched) as u8;
-        }
+            })().unwrap_or(false)
+        } else {
+            false
+        };
         let minimap = (|| {
             if !pipeline.stages.iter().any(|s| s.shader.hash == "67e814f3c3be6dac")
                 || !pipeline.stages.iter().any(|s| s.shader.hash == "46447d58f4954cd1")
@@ -8246,13 +8249,36 @@ impl State {
             // The isolated radar surface observed in the retail Series X capture.
             Some((source.Width, source.Height, source.Format.0) == (994, 624, 87))
         })().unwrap_or(false);
-        let radar_group = self.hud_radar_group != 0;
-        if minimap {
-            // The adjacent clock and mouse glyph are submitted after the
-            // radar texture, until the next stencil group starts.
-            self.hud_radar_group = 2;
-        }
-        crate::hud_layout::viewport(*viewport, minimap || radar_group)
+        let stat_badge = (|| {
+            if !pipeline.stages.iter().any(|s| s.shader.hash == "d166c341988178de") {
+                return None;
+            }
+            let Root::Table(table) = self.roots_ref(false).first()? else { return None };
+            let View::Constant(address, 1536) = crate::descriptor::view(*table)? else { return None };
+            let mut bytes = [0u8; 32];
+            if !crate::host::read_into(address as *const u8, &mut bytes) { return None; }
+            let f = |i: usize| -> Option<f32> {
+                Some(f32::from_le_bytes(bytes[i * 4..(i + 1) * 4].try_into().ok()?))
+            };
+            let (r, g, b, mul_r, mul_g, mul_b) = (f(0)?, f(1)?, f(2)?, f(4)?, f(5)?, f(6)?);
+            Some(
+                r < -0.5
+                    && g < -0.5
+                    && b < -0.5
+                    && (mul_r - 1.0).abs() < 0.01
+                    && (mul_g - 1.0).abs() < 0.01
+                    && (mul_b - 1.0).abs() < 0.01,
+            )
+        })().unwrap_or(false);
+        let (next_group, in_radar) = advance_hud_radar_group(
+            self.hud_radar_group,
+            stencil_quad,
+            stencil_radar,
+            minimap,
+            stat_badge,
+        );
+        self.hud_radar_group = next_group;
+        crate::hud_layout::viewport(*viewport, in_radar)
     }
 
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
@@ -8882,22 +8908,29 @@ fn entry_kind(entry: u32) -> ResourceType {
     }
 }
 
-/// The word of the table entry at `handle` if its record carries bytes of
-/// the fed heap (`crate::descriptor::stage::carried_bytes`): their place in
-/// the heap view (`larp_shader::emit::BYTES_IN_HEAP`), and the list's
-/// read of them noted, as for a table's constants ([`table_constants`]):
-/// they are complete before the list is closed, and its submission goes
-/// behind their copies. No view is made and nothing is held; the word
-/// stands while the list does. None for any other record, and for bytes the
-/// heap view does not show on 16 bytes (or with no heap view): that entry
-/// is a view like any other.
-fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
+/// The word of the table entry at `handle`, made readable as `kind`, if its
+/// record carries bytes of the fed heap
+/// (`crate::descriptor::stage::carried_bytes`): their place in the heap view
+/// (`larp_shader::emit::BYTES_IN_HEAP`), and the list's read of them noted,
+/// as for a table's constants ([`table_constants`]): they are complete
+/// before the list is closed, and its submission goes behind their copies.
+/// No view is made and nothing is held; the word stands while the list does.
+/// None for any other record, and for bytes the heap view does not show on
+/// 16 bytes, or on 4 at an SRV entry (or with no heap view): that entry is a
+/// view like any other.
+fn bytes_word(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    handle: u64,
+    kind: ResourceType,
+) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
     let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
-    let units = host.heap_view(at, len)?;
+    // Translated shaders read the place of a heap word's bytes at raw SRVs only.
+    let named = if kind == ResourceType::Srv { host.heap_bytes(at, len)? } else { host.heap_view(at, len)? };
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
-    Some(larp_shader::emit::BYTES_IN_HEAP | units)
+    Some(larp_shader::emit::BYTES_IN_HEAP | named)
 }
 
 /// A list's entry (its index and class) with what a walk found: what its
@@ -9627,9 +9660,55 @@ mod fixed_state_tests {
     }
 }
 
+fn advance_hud_radar_group(
+    current: u8,
+    stencil_quad: bool,
+    stencil_radar: bool,
+    minimap: bool,
+    stat_badge: bool,
+) -> (u8, bool) {
+    if stencil_quad {
+        let next = u8::from(stencil_radar);
+        return (next, next != 0);
+    }
+    if minimap {
+        return (2, true);
+    }
+    // Exit the radar group on the top-left health badge (`d166c341988178de`
+    // circular background) so both the badge and its trailing heart sprite sit
+    // in the centered 16:9 HUD zone alongside the health bar.
+    if stat_badge {
+        return (0, false);
+    }
+    (current, current != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_radar_group_excludes_trailing_stat_bar_heart_icon() {
+        let mut group = 0u8;
+        let mut step = |stencil_quad, stencil_radar, minimap, stat_badge| {
+            let (next, in_radar) =
+                advance_hud_radar_group(group, stencil_quad, stencil_radar, minimap, stat_badge);
+            group = next;
+            in_radar
+        };
+        // Radar stencil quad + fill + blips + minimap + radar clock text (`stat_badge = false`)
+        assert!(step(true, true, false, false));
+        assert!(step(false, false, false, false));
+        assert!(step(false, false, false, false));
+        assert!(step(false, false, true, false));
+        assert!(step(false, false, false, false));
+        // Top-left health circular badge (`stat_badge = true`) resets `group` to 0
+        assert!(!step(false, false, false, true));
+        // Health heart sprite + health bar stencil quad stay outside radar group
+        assert!(!step(false, false, false, false));
+        assert!(!step(true, false, false, false));
+        assert_eq!(group, 0);
+    }
 
     #[test]
     #[ignore = "requires native D3D12, LARP_BYTE_VIEWS=0 and its own process"]

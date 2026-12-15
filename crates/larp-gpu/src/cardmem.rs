@@ -369,15 +369,16 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// its pool fills, and the title then retries the loads refused at the
 /// pool's budget without end: tens of millions of refusals a minute, each
 /// under its pager's lock, the CPU spent on them and the refused models
-/// (roads, faces) and their lighting left out (#3080). Thinning far textures
+/// (roads, faces) and their lighting left out. Thinning far textures
 /// gives that room back to what is near, which the title then streams by its
 /// own jobs; its own priorities and prefetch by motion stay its own.
 ///
 /// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
 /// with refusals at the pool's budget or the card's use past its target;
-/// down one after a calm of [`LOWER_FRAMES`] frames (no refusals, the pool
-/// under nine tenths of its budget, the card under its target), the calm
-/// asked for doubling each time a lowering is undone soon after
+/// down one after a calm of [`LOWER_FRAMES`] frames (no refusals, the card
+/// under its target; the title keeps its pool full as a cache, so a full pool
+/// that takes what it asks is calm), the calm asked for doubling each time a
+/// lowering is undone soon after
 /// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. A card with room
 /// stays at level 0: nothing changes there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,8 +398,6 @@ pub(crate) struct Pressure {
 pub(crate) struct Sample {
     /// Hand-outs refused at the pool's budget or for room since the last step.
     pub(crate) refused: u64,
-    /// The pool's use in thousandths of its budget.
-    pub(crate) pool_milli: u64,
     /// The card's use is past the layer's target.
     pub(crate) card_over: bool,
 }
@@ -445,8 +444,8 @@ impl Pressure {
             return None;
         }
         self.hot = 0;
-        if s.pool_milli >= 900 || (s.card_over && self.level <= CARD_OVER_MOST) {
-            // Full but taking what it asks: hold.
+        if s.card_over && self.level <= CARD_OVER_MOST {
+            // The card past its target holds what it raised to.
             self.calm = 0;
             return None;
         }
@@ -485,7 +484,6 @@ pub(crate) fn pressure_tick(frame: u64) {
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
     let card_over = figures().is_some_and(|f| f.used > f.target());
-    let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % 600 == 0 {
         tracing::debug!(
             level = p.level,
@@ -497,7 +495,7 @@ pub(crate) fn pressure_tick(frame: u64) {
             "streaming pressure"
         );
     }
-    if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
+    if let Some(level) = p.step(Sample { refused, card_over }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -940,9 +938,9 @@ fn reset_placed_word(placed: &impl PlacedWord) -> u64 {
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
 const LOOKS_OVER: usize = 1;
-/// Kept textures dropped for the target, and their bytes.
-pub(crate) const KEPT_DROPPED: usize = 2;
-pub(crate) const KEPT_DROPPED_BYTES: usize = 3;
+/// Kept textures dropped for the target, and their bytes ([`KeptDrop`]).
+const KEPT_DROPPED: usize = 2;
+const KEPT_DROPPED_BYTES: usize = 3;
 /// Textures placed in a heap made past the target (no room in the heaps
 /// there were), and textures larger than a heap, given one of their own.
 pub(crate) const PAST_TARGET: usize = 4;
@@ -953,7 +951,11 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Kept textures dropped because the kept side was over its own ceiling,
+/// and their bytes ([`KeptDrop`]).
+const KEPT_CEILING: usize = 9;
+const KEPT_CEILING_BYTES: usize = 10;
+const COUNTS: usize = 11;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -976,6 +978,40 @@ fn format_no_figures_line(staging: [u64; 3]) -> String {
         "; the card's budget: the system reports no figures, so nothing is bounded{}",
         format_staging_placements(staging)
     )
+}
+
+/// Why a kept texture (`crate::mips` `Store::trim`) left the store: each
+/// reason has its own counts on the line, so drops for the card's target
+/// are told apart from the kept side's own trimming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeptDrop {
+    /// The streamed textures' heaps needed the free space the card's target
+    /// asks for.
+    Target,
+    /// The kept side was over its ceiling, whatever the card's use.
+    Ceiling,
+}
+
+impl KeptDrop {
+    /// Its count of textures and its count of their bytes.
+    fn counts(self) -> [usize; 2] {
+        match self {
+            KeptDrop::Target => [KEPT_DROPPED, KEPT_DROPPED_BYTES],
+            KeptDrop::Ceiling => [KEPT_CEILING, KEPT_CEILING_BYTES],
+        }
+    }
+}
+
+/// Counts a kept texture of `bytes` dropped for `why`.
+pub(crate) fn kept_dropped(why: KeptDrop, bytes: u64) {
+    count_kept_drop(&COUNT, why, bytes);
+}
+
+/// [`kept_dropped`] into the counts `count`.
+fn count_kept_drop(count: &[AtomicU64; COUNTS], why: KeptDrop, bytes: u64) {
+    let [textures, of_bytes] = why.counts();
+    count[textures].fetch_add(1, Relaxed);
+    count[of_bytes].fetch_add(bytes, Relaxed);
 }
 
 /// The budget's part of the account's line (`crate::hostmem` `line`), with
@@ -1018,9 +1054,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let staging_text = format_staging_placements(staging);
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
-         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB{staging_text}",
+         is with the required){heaps}; {}{staging_text}",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system {
@@ -1030,10 +1064,23 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
+        since_line(&c),
+    )
+}
+
+/// The counts `c` of [`line`], taken since the last line.
+fn since_line(c: &[u64; COUNTS]) -> String {
+    let mb = |b: u64| b >> 20;
+    format!(
+        "since the last line: {} of {} looks over the target, {} kept textures dropped for it ({} MB) and {} for the \
+         kept side's ceiling ({} MB), {} textures placed in a heap made past the target, {} given a heap of their own; \
+         of {} streamed textures placed {} on 4 KiB, {} MB less than at 64 KiB",
         c[LOOKS_OVER],
         c[LOOKS],
         c[KEPT_DROPPED],
         mb(c[KEPT_DROPPED_BYTES]),
+        c[KEPT_CEILING],
+        mb(c[KEPT_CEILING_BYTES]),
         c[PAST_TARGET],
         c[OWN_HEAP],
         c[PLACED],
@@ -1260,6 +1307,41 @@ mod tests {
         assert_eq!(read_room(&word), (0, Some(ROOM_UNIT)));
     }
 
+    /// A kept texture dropped for the card's target and those dropped for
+    /// the kept side's own ceiling land in counts of their own, of sizes
+    /// that differ per reason, so one counted under the other shows.
+    #[test]
+    fn kept_drops_are_counted_by_their_reason() {
+        let count: [AtomicU64; COUNTS] = std::array::from_fn(|_| AtomicU64::new(0));
+        count_kept_drop(&count, KeptDrop::Target, 5 << 20);
+        count_kept_drop(&count, KeptDrop::Ceiling, 3 << 20);
+        count_kept_drop(&count, KeptDrop::Ceiling, 4 << 20);
+        let c: [u64; COUNTS] = std::array::from_fn(|i| count[i].load(Relaxed));
+        let mut want = [0u64; COUNTS];
+        want[KEPT_DROPPED] = 1;
+        want[KEPT_DROPPED_BYTES] = 5 << 20;
+        want[KEPT_CEILING] = 2;
+        want[KEPT_CEILING_BYTES] = 7 << 20;
+        assert_eq!(c, want);
+    }
+
+    /// The line says the target's drops "for it" and the ceiling's apart,
+    /// each with its own MB, among counts that all differ.
+    #[test]
+    fn the_line_says_the_targets_and_the_ceilings_drops_apart() {
+        let mut c: [u64; COUNTS] = std::array::from_fn(|i| 100 + i as u64);
+        c[KEPT_DROPPED] = 2;
+        c[KEPT_DROPPED_BYTES] = 11 << 20;
+        c[KEPT_CEILING] = 7;
+        c[KEPT_CEILING_BYTES] = 13 << 20;
+        let text = since_line(&c);
+        assert!(
+            text.contains("2 kept textures dropped for it (11 MB) and 7 for the kept side's ceiling (13 MB), "),
+            "{text}"
+        );
+        assert!(text.starts_with("since the last line: 101 of 100 looks over the target, "), "{text}");
+    }
+
     /// The room of the look with `count`, for the race test: a function of
     /// the count, so a read that pairs one look's count with another's room
     /// shows.
@@ -1473,8 +1555,8 @@ mod tests {
         assert_eq!(why(Some(false), true, Some(gib(8)), true), None);
     }
 
-    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };
-    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false };
+    const PRESSED: Sample = Sample { refused: 1000, card_over: false };
+    const CALM: Sample = Sample { refused: 0, card_over: false };
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
         (0..frames).filter_map(|_| p.step(s)).collect()
@@ -1501,7 +1583,6 @@ mod tests {
     fn a_card_with_room_is_never_thinned() {
         let mut p = Pressure::default();
         assert!(run(&mut p, CALM, 10_000).is_empty());
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false }, 10_000).is_empty());
         assert_eq!(p.level, 0);
     }
 
@@ -1511,13 +1592,23 @@ mod tests {
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
         // Held at the most.
         assert!(run(&mut p, PRESSED, 1000).is_empty());
-        // A full pool that takes what it asks for holds the level.
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false }, 10_000).is_empty());
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
         assert_eq!(run(&mut p, CALM, 1), [3]);
         // The card past its target presses as refusals do.
         let mut q = Pressure::default();
-        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
+        assert_eq!(run(&mut q, Sample { refused: 0, card_over: true }, RAISE_FRAMES), [1]);
+    }
+
+    #[test]
+    fn calm_lowers_one_level_per_calm_down_to_zero() {
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+        for level in (0..MOST_PRESSURE).rev() {
+            assert!(run(&mut p, CALM, LOWER_FRAMES - 1).is_empty(), "lowered early to {}", p.level);
+            assert_eq!(run(&mut p, CALM, 1), [level]);
+        }
+        assert!(run(&mut p, CALM, 10_000).is_empty());
+        assert_eq!(p.level, 0);
     }
 
     #[test]
@@ -1533,13 +1624,13 @@ mod tests {
 
     #[test]
     fn the_card_past_its_target_thins_far_bands_only_and_holds() {
-        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true };
+        const OVER: Sample = Sample { refused: 0, card_over: true };
         let mut p = Pressure::default();
         // Raised to the card's most and held there, however long.
         assert_eq!(run(&mut p, OVER, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
         // Refusals raise past it; the card past its target alone then
         // lowers back to its most, not below.
-        let hot = Sample { refused: 5, pool_milli: 1000, card_over: true };
+        let hot = Sample { refused: 5, card_over: true };
         assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
         let levels = run(&mut p, OVER, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));

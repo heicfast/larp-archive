@@ -880,20 +880,71 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
 
 /// Reads one blob file. The API's size field is a `u32`, so a blob past
 /// `u32::MAX` is refused from its metadata, before anything is allocated.
-fn read_blob(dir: &Path, file: &Path, name: &str) -> Result<Vec<u8>, HRESULT> {
-    let mut file = std::fs::File::open(file).map_err(|e| io_error(dir, &e))?;
+fn read_blob(dir: &Path, path: &Path, name: &str) -> Result<Vec<u8>, HRESULT> {
+    let mut file = std::fs::File::open(path).map_err(|e| io_error(dir, &e))?;
     let len = file.metadata().map_err(|e| io_error(dir, &e))?.len();
-    if reportable_size(len).is_none() {
-        tracing::warn!(
-            dir = %dir.display(),
-            blob = name,
-            len,
-            "game save: blob too large to read"
-        );
+    #[cfg(test)]
+    read_tests::resize_after_metadata(path).map_err(|e| io_error(dir, &e))?;
+    read_blob_from(&mut file, len, dir, name)
+}
+
+fn read_blob_from<R: std::io::Read>(
+    mut reader: R,
+    expected_len: u64,
+    dir: &Path,
+    name: &str,
+) -> Result<Vec<u8>, HRESULT> {
+    use std::io::Read as _;
+    use std::sync::Once;
+
+    if reportable_size(expected_len).is_none() {
+        static TOO_LARGE: Once = Once::new();
+        TOO_LARGE.call_once(|| {
+            tracing::warn!(
+                dir = %dir.display(),
+                blob = name,
+                bytes = expected_len,
+                "game save: blob too large to read (said once)"
+            );
+        });
         return Err(NO_ACCESS);
     }
-    let mut data = Vec::with_capacity(len as usize);
-    std::io::Read::read_to_end(&mut file, &mut data).map_err(|e| io_error(dir, &e))?;
+
+    // Reserve the probe byte too: appending it to a full buffer in
+    // read_to_end could otherwise abort on allocation failure.
+    let expected = usize::try_from(expected_len).map_err(|_| NO_ACCESS)?;
+    let cap = expected.checked_add(1).ok_or(NO_ACCESS)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(cap).map_err(|e| {
+        static NO_MEMORY: Once = Once::new();
+        NO_MEMORY.call_once(|| {
+            tracing::warn!(
+                dir = %dir.display(),
+                blob = name,
+                bytes = cap,
+                %e,
+                "game save: could not reserve the blob buffer (said once)"
+            );
+        });
+        NO_ACCESS
+    })?;
+    std::io::Read::by_ref(&mut reader)
+        .take(expected_len.saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|e| io_error(dir, &e))?;
+    if data.len() != expected {
+        static RESIZED: Once = Once::new();
+        RESIZED.call_once(|| {
+            tracing::warn!(
+                dir = %dir.display(),
+                blob = name,
+                expected = expected_len,
+                actual = data.len(),
+                "game save: blob length in bytes changed during read (said once)"
+            );
+        });
+        return Err(NO_ACCESS);
+    }
     Ok(data)
 }
 
@@ -1363,7 +1414,7 @@ mod crash_tests {
     }
 
     /// A folder of its own under the temp folder.
-    fn scratch(name: &str) -> PathBuf {
+    pub(super) fn scratch(name: &str) -> PathBuf {
         let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("larp-save-{name}-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1500,6 +1551,121 @@ mod crash_tests {
         assert_eq!(left, Some(new));
         assert!(old_gone);
         assert_eq!(kept, b"old b");
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use std::io::Read;
+    use std::ptr::{null, null_mut};
+
+    use super::*;
+
+    struct Counted<'a> {
+        bytes: &'a [u8],
+        consumed: usize,
+    }
+
+    impl Read for Counted<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.bytes.read(buf)?;
+            self.consumed += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn exact_lengths_including_empty_succeed() {
+        let dir = Path::new(".");
+        assert_eq!(read_blob_from(&b""[..], 0, dir, "a"), Ok(vec![]));
+        assert_eq!(read_blob_from(&b"abc"[..], 3, dir, "a"), Ok(b"abc".to_vec()));
+    }
+
+    #[test]
+    fn truncated_blob_fails() {
+        assert_eq!(read_blob_from(&b"ab"[..], 3, Path::new("."), "a"), Err(NO_ACCESS));
+    }
+
+    #[test]
+    fn grown_blob_fails() {
+        assert_eq!(read_blob_from(&b"a"[..], 0, Path::new("."), "a"), Err(NO_ACCESS));
+        assert_eq!(read_blob_from(&b"abcd"[..], 3, Path::new("."), "a"), Err(NO_ACCESS));
+    }
+
+    #[test]
+    fn growth_reads_only_one_extra_byte() {
+        let mut reader = Counted { bytes: &[7; 3 + 4096], consumed: 0 };
+        let result = read_blob_from(&mut reader, 3, Path::new("."), "a");
+        assert_eq!(reader.consumed, 4);
+        assert_eq!(result, Err(NO_ACCESS));
+    }
+
+    #[test]
+    fn unreportable_size_fails_before_reading() {
+        let mut reader = Counted { bytes: b"abc", consumed: 0 };
+        let result = read_blob_from(&mut reader, u64::from(u32::MAX) + 1, Path::new("."), "a");
+        assert_eq!(result, Err(NO_ACCESS));
+        assert_eq!(reader.consumed, 0);
+    }
+
+    // Change the open file through a second handle at a deterministic point.
+    // Both entry points perform the read on the calling thread.
+    thread_local! {
+        static RESIZE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn resize_after_metadata(path: &Path) -> std::io::Result<()> {
+        if let Some(len) = RESIZE.take() {
+            std::fs::OpenOptions::new().write(true).open(path)?.set_len(len)?;
+        }
+        Ok(())
+    }
+
+    fn check_reads(case: &str, read: impl Fn(&Container, &mut u32, &mut [u8]) -> HRESULT) {
+        let root = crash_tests::scratch(case);
+        let c = Provider { root: root.clone() }.container("Slot");
+        commit(&c.dir, 1, "Slot", "", &[("a", Source::Data(b"abc"))]).unwrap();
+        let path = c.dir.join("v1/0");
+        let mut count = 0;
+        let mut out = [0; 64];
+        assert_eq!(read(&c, &mut count, &mut out), S_OK);
+        assert_eq!(count, 1);
+        assert_eq!(&out[BLOB..BLOB + 5], b"a\0abc");
+
+        for len in [2, 4] {
+            std::fs::write(&path, b"abc").unwrap();
+            RESIZE.set(Some(len));
+            count = u32::MAX;
+            out.fill(0xcc);
+            let hr = read(&c, &mut count, &mut out);
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
+            assert_eq!(hr, NO_ACCESS, "file resized to {len} bytes");
+            assert_eq!(count, u32::MAX);
+            assert_eq!(out, [0xcc; 64]);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sync_read_rejects_resized_file() {
+        check_reads("sync-read", |c, count, out| {
+            read_blobs(null(), c, null(), count, out.len(), out.as_mut_ptr())
+        });
+    }
+
+    #[test]
+    fn async_result_rejects_resized_file() {
+        check_reads("async-read", |c, count, out| {
+            let mut block = AsyncBlock {
+                queue: null(),
+                context: null_mut(),
+                callback: None,
+                internal: [0; 4],
+            };
+            let name = c"a".as_ptr();
+            assert_eq!(read_async(null(), c, &name, 1, &mut block), S_OK);
+            read_result(null(), &mut block, out.len(), out.as_mut_ptr(), count)
+        });
     }
 }
 

@@ -954,7 +954,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
-    let tagged = inputs.as_ref().is_some_and(|f| {
+    let tag = |f: &crate::dlssfg::ForStreamline| {
         let constants = f.constants(previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
@@ -999,24 +999,43 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             "Streamline: the first frame with depth and motion vectors tagged"
         );
         true
-    });
-    if !tagged && state.on {
-        // A menu, load or rejected input invalidates the previous tags.
+    };
+    let clear_tags = || {
         let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_BACKBUFFER]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+    };
+    present_with_tags(state, inputs, sizes, tag, clear_tags, |f| f.keep, |state, on| {
+        switch(functions, state, on, wanted, size)
+    });
+}
+
+/// Only successfully tagged inputs can enable generation for this present.
+fn present_with_tags<T>(
+    state: &mut State,
+    inputs: Option<T>,
+    sizes: Option<[[u32; 2]; 3]>,
+    tag: impl FnOnce(&T) -> bool,
+    clear_tags: impl FnOnce(),
+    keep: impl FnOnce(T) -> Box<dyn std::any::Any + Send>,
+    switch: impl FnOnce(&mut State, bool),
+) {
+    let tagged = inputs.as_ref().is_some_and(tag);
+    if !tagged && state.on {
+        // A menu, load or rejected input invalidates the previous tags.
+        clear_tags();
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        state.kept.push(f.keep);
+        state.kept.push(keep(f));
         let keep_limit = kept_limit(buffers());
         while state.kept.len() > keep_limit {
             let old = state.kept.remove(0);
             crate::host::retire(old);
         }
     }
-    switch(functions, state, tagged, wanted, size);
+    switch(state, tagged);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
@@ -1187,25 +1206,48 @@ pub(crate) fn after_present() {
     }
 }
 
-/// Before the swap chain's buffers are made again: frame generation off
-/// (asked on again at the next present).
-pub(crate) fn resizing() {
-    if !live() {
-        return;
-    }
-    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
+/// Switch off frame generation before replacing the back buffers. On failure
+/// keep the current swap chain and retry at the next present.
+#[must_use]
+pub(crate) fn resizing() -> bool {
+    // Lock order: the host holds the presenter lock before taking STATE.
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = state.as_mut().filter(|s| s.on) {
-        let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+    resizing_with(live(), state.as_mut(), &FG_PER, &QUIET, |options| {
+        let set_options = FUNCTIONS.get()?.dlssg_set_options?;
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-        // SAFETY: filled options.
-        unsafe { set_options(&viewport, &options) };
-        s.on = false;
-        s.generated = 0;
-        s.previous_sizes = None;
-        FG_PER.store(1, Relaxed);
-        QUIET.store(0, Relaxed);
+        // SAFETY: the presenting thread keeps the viewport and options alive for the call.
+        Some(unsafe { set_options(&viewport, options) })
+    })
+}
+
+fn resizing_with(
+    live: bool,
+    state: Option<&mut State>,
+    fg_per: &AtomicU32,
+    quiet: &AtomicU32,
+    set_options: impl FnOnce(&abi::DlssgOptions) -> Option<i32>,
+) -> bool {
+    let Some(s) = state.filter(|s| s.on) else { return true };
+    if !live {
+        once!(warn, "Streamline: frame generation is still on but Streamline is unavailable, retrying the swap chain change at the next present (said once)");
+        return false;
     }
+    let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+    let Some(code) = set_options(&options) else {
+        once!(warn, "Streamline: slDLSSGSetOptions unavailable, retrying the swap chain change at the next present (said once)");
+        return false;
+    };
+    if code != abi::RESULT_OK {
+        once!(warn, code, result = abi::result_name(code),
+            "Streamline: slDLSSGSetOptions failed to disable frame generation, retrying the swap chain change at the next present (said once)");
+        return false;
+    }
+    s.on = false;
+    s.generated = 0;
+    s.previous_sizes = None;
+    fg_per.store(1, Relaxed);
+    quiet.store(0, Relaxed);
+    true
 }
 
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
@@ -1263,8 +1305,113 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// Exercise consecutive frame tokens with local input slots and a scripted driver.
+    pub(crate) fn check_deferred_frame(
+        off_error: i32,
+        mut change: impl FnMut(bool, &dyn Fn(bool) -> Option<[u32; 2]>) -> bool,
+    ) {
+        let sizes = Some([[1280, 720], [960, 540], [1920, 1080]]);
+        let mut state = State::default();
+        let fg_per = AtomicU32::new(3);
+        let quiet = AtomicU32::new(7);
+        let submitted = Mutex::new(Some([1, 2]));
+        let earlier = Mutex::new(None);
+        let take = |enabled| crate::dlssfg::take_streamline_frame(enabled, &submitted, &earlier, |ids| {
+            *earlier.lock().unwrap() = Some(ids);
+            Some(ids)
+        });
+        let mut pending = vec![(2, [3, 4]), (4, [5, 6])];
+        let mut tags = Vec::new();
+        let mut enables = Vec::new();
+        let mut present = |token, state: &mut State| {
+            present_with_tags(state, take(true), sizes, |ids| {
+                tags.push((token, *ids));
+                true
+            }, || panic!("unexpected null tags on token {token}"), |ids| Box::new(ids), |state, on| {
+                if on && !state.on {
+                    enables.push(token);
+                }
+                state.on = on;
+                state.generated = if on { 2 } else { 0 };
+            });
+        };
+        present(1, &mut state);
+        assert!(state.on);
+        *submitted.lock().unwrap() = crate::dlssfg::take_pending(&mut pending, 2);
+        let released = resizing_with(true, Some(&mut state), &fg_per, &quiet, |options| {
+            assert_eq!(options.mode, abi::DLSSG_OFF);
+            Some(off_error)
+        });
+        assert!(!change(released, &take));
+        let history_after_skip = *earlier.lock().unwrap();
+        assert!(state.on);
+        assert_eq!(state.generated, 2);
+        assert_eq!(state.previous_sizes, sizes);
+        assert_eq!((fg_per.load(Relaxed), quiet.load(Relaxed)), (3, 7));
+
+        let released = resizing_with(true, Some(&mut state), &fg_per, &quiet, |_| Some(abi::RESULT_OK));
+        assert!(change(released, &take));
+        assert!(!state.on);
+        present(3, &mut state); // No new dispatch after the skipped token 2.
+        let enabled_without_dispatch = state.on;
+        *submitted.lock().unwrap() = crate::dlssfg::take_pending(&mut pending, 4);
+        assert!(change(true, &take));
+        present(4, &mut state);
+        assert_eq!(tags, [(1, [1, 2]), (4, [5, 6])]);
+        assert_eq!(enables, [1, 4]);
+        assert!(!enabled_without_dispatch);
+        assert_eq!(history_after_skip, None);
+    }
+
+    #[test]
+    fn resizing_without_streamline_defers_only_while_generation_is_on() {
+        let sizes = Some([[1280, 720], [960, 540], [1920, 1080]]);
+        let mut state = State { on: true, generated: 2, previous_sizes: sizes, ..State::default() };
+        let fg_per = AtomicU32::new(3);
+        let quiet = AtomicU32::new(7);
+        let resize = |state: Option<&mut State>| {
+            resizing_with(false, state, &fg_per, &quiet, |_| panic!("Streamline is not live"))
+        };
+        assert!(resize(None));
+        assert!(resize(Some(&mut State::default())));
+        assert!(!resize(Some(&mut state)));
+        assert!(state.on);
+        assert_eq!(state.generated, 2);
+        assert_eq!(state.previous_sizes, sizes);
+        assert_eq!(fg_per.load(Relaxed), 3);
+        assert_eq!(quiet.load(Relaxed), 7);
+    }
+
+    #[test]
+    fn resizing_retries_until_streamline_releases_the_old_buffers() {
+        let sizes = Some([[1280, 720], [960, 540], [1920, 1080]]);
+        let mut state = State { on: true, generated: 2, previous_sizes: sizes, ..State::default() };
+        let fg_per = AtomicU32::new(3);
+        let quiet = AtomicU32::new(7);
+        for result in [Some(abi::RESULT_FEATURE_NOT_SUPPORTED), Some(abi::RESULT_WARN_OUT_OF_VRAM), None] {
+            let ready = resizing_with(true, Some(&mut state), &fg_per, &quiet, |options| {
+                assert_eq!(options.mode, abi::DLSSG_OFF);
+                assert_eq!(options.flags & abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF, 0);
+                result
+            });
+            assert!(!ready, "resize allowed after {result:?}");
+            assert!(state.on);
+            assert_eq!(state.generated, 2);
+            assert_eq!(state.previous_sizes, sizes);
+            assert_eq!(fg_per.load(Relaxed), 3);
+            assert_eq!(quiet.load(Relaxed), 7);
+        }
+        assert!(resizing_with(true, Some(&mut state), &fg_per, &quiet, |_| Some(abi::RESULT_OK)));
+        assert!(!state.on);
+        assert_eq!(state.generated, 0);
+        assert_eq!(state.previous_sizes, None);
+        assert_eq!(fg_per.load(Relaxed), 1);
+        assert_eq!(quiet.load(Relaxed), 0);
+        assert!(resizing_with(true, Some(&mut state), &fg_per, &quiet, |_| panic!("already off")));
+    }
 
     #[test]
     fn a_barred_picture_is_its_part_of_the_back_buffer() {

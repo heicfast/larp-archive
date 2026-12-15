@@ -6085,6 +6085,27 @@ pub(super) mod gpu {
             "pure-table raw SRV and raw UAV must both keep the VIEW_LIMIT UMin (nolim={nolim_umins}, lim={lim_umins})"
         );
 
+        // Reads of the pure-table raw SRV wider or narrower than one dword, each
+        // stored to the UAV from byte 0: `s_buffer_load_dwordx4`, `buffer_load_dwordx4`,
+        // and `buffer_load_ubyte` at byte 0 with `buffer_load_ushort` at byte 2.
+        let pure_reading = |load: &[u32], dwords: u8| {
+            let mut code: Vec<u32> = vec![s_mov_b32(1, 0x80), s_mov_b32(3, 0x80)];
+            code.extend_from_slice(&s_load_dwordx4(4, 0));
+            code.extend_from_slice(&s_load_dwordx4(8, 2));
+            code.extend_from_slice(load);
+            code.extend((0..dwords).flat_map(|k| buffer_store_dword(k, 8, 4 * u16::from(k))));
+            code.push(S_ENDPGM);
+            let code = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+            lower_program(&NativeProgram { code, ..pure_native.clone() }).0
+        };
+        let scalar_x4 = {
+            let mut load = smem_buf(0x0A, 12, 4, 0).to_vec();
+            load.extend((0..4u8).map(|k| vop1(0x001, k, sgpr(12 + k))));
+            pure_reading(&load, 4)
+        };
+        let vector_x4 = pure_reading(&mubuf(0x0E, 0, 0, 4, false, 0), 4);
+        let narrow = pure_reading(&[mubuf(0x08, 0, 0, 4, false, 0), mubuf(0x0A, 1, 0, 4, false, 2)].concat(), 2);
+
         // 2. Mixed Table + ResourceHeap `Source::Phi` (`!through_tables(src, true)`):
         //    MUST fall back cleanly to `t253` (`SLOT_SHIFTS`) with `index & 0xCFFF_FFFF`.
         let mut mixed_words: Vec<u32> = vec![s_mov_b32(3, 0x80), s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
@@ -6177,6 +6198,18 @@ pub(super) mod gpu {
         //    - A raw SRV list word past the heap reads the null view (slot 15 a null SRV
         //      while `null_srv_at_limit` is set, else a null UAV)
         let null_srv_at_limit = std::cell::Cell::new(false);
+        // Dword `b / 4` of the SRVs' buffer holds `b` in its low half; the rest is zero.
+        const SRC_DATA: [u32; 8] = [
+            0x1111_0000,
+            0x2222_0004,
+            0x3333_0008,
+            0x4444_000C,
+            0x5555_0010,
+            0x6666_0014,
+            0x7777_0018,
+            0x8888_001C,
+        ];
+        let src_dword = |byte: u32| SRC_DATA.get(byte as usize / 4).copied().unwrap_or(0);
         let run_p3c1 = |host: &Host,
                         shader: &HostShader,
                         t252_words: &[u32],
@@ -6204,16 +6237,7 @@ pub(super) mod gpu {
                 let src_buf = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
                 let mut p = std::ptr::null_mut();
                 src_buf.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
-                let src_data: [u32; 8] = [
-                    0x1111_0000,
-                    0x2222_0004,
-                    0x3333_0008,
-                    0x4444_000C,
-                    0x5555_0010,
-                    0x6666_0014,
-                    0x7777_0018,
-                    0x8888_001C,
-                ];
+                let src_data = SRC_DATA;
                 std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
                 std::ptr::copy_nonoverlapping(src_data.as_ptr(), p.cast::<u32>(), src_data.len());
                 src_buf.Unmap(0, None);
@@ -6459,6 +6483,27 @@ pub(super) mod gpu {
             assert_eq!(out[0], 0x5555_0010, "{label}: BYTES_IN_HEAP offset 16 mismatch");
             assert_eq!(sentinel, 0xDEAD_BEEF);
 
+            // Bits 28..29 (`BYTES_PLACE`) start the bytes 4, 8 or 12 bytes into their unit,
+            // for every width of read.
+            for (units, place) in [(0u32, 1u32), (0, 2), (0, 3), (1, 1), (1, 3)] {
+                let word = super::super::BYTES_IN_HEAP | place << 28 | units;
+                let byte = 16 * units + 4 * place;
+                let case = format!("{label} BYTES_IN_HEAP units {units} place {place}");
+                let run = |shader: &HostShader| {
+                    let (out, sentinel) = run_p3c1(&host, shader, &[word, 1], &poison_t253, 0, 0)
+                        .unwrap_or_else(|e| panic!("{case}: {e}"));
+                    assert_eq!(sentinel, 0xDEAD_BEEF, "{case}: sentinel corrupted");
+                    out
+                };
+                assert_eq!(run(&pure_shader)[0], src_dword(byte), "{case}: scalar dword");
+                let want4: Vec<u32> = (0..4).map(|k| src_dword(byte + 4 * k)).collect();
+                assert_eq!(run(&scalar_x4)[..4], want4[..], "{case}: scalar dwordx4");
+                assert_eq!(run(&vector_x4)[..4], want4[..], "{case}: vector dwordx4");
+                let out = run(&narrow);
+                assert_eq!(out[0], src_dword(byte) & 0xFF, "{case}: ubyte at byte 0");
+                assert_eq!(out[1], src_dword(byte) >> 16, "{case}: ushort at byte 2");
+            }
+
             // Pure-table raw UAV t253 shift = 8 under a stale packed 4 (writes byte 8 -> out[2],
             // leaves out[0] and out[1] == 0).
             let (out, sentinel) = run_p3c1(&host, &pure_shader, &[0, (1 << 28) | 1], &[0, 8, 12, 12], 0, 0)
@@ -6520,6 +6565,16 @@ pub(super) mod gpu {
             )
             .unwrap_or_else(|e| panic!("{label} mixed BYTES_IN_HEAP arm: {e}"));
             assert_eq!(out_inheap[0], 0x5555_0010, "{label}: mixed Phi BYTES_IN_HEAP arm mismatch");
+            let (out_placed, _) = run_p3c1(
+                &host,
+                &mixed_shader,
+                &[super::super::BYTES_IN_HEAP | 2 << 28 | 1, 1],
+                &mixed_t253,
+                1,      // s0 != 0 -> Table arm, units 1 place 2 -> slot 14 byte 24
+                3 * 32,
+            )
+            .unwrap_or_else(|e| panic!("{label} mixed placed BYTES_IN_HEAP arm: {e}"));
+            assert_eq!(out_placed[0], src_dword(24), "{label}: mixed Phi BYTES_IN_HEAP place 2 mismatch");
 
             // A raw SRV list word whose slot lies past the heap (a read one entry past a
             // list finds whatever the title keeps there) reads the null view at

@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from frame_report import log_encoding, summarize, timestamp, windows
+from frame_report import _UNKNOWN_BUSY, _logical_lines, _starts_new_line, log_encoding, summarize, timestamp, windows
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 ORDER = ("baseline", "candidate", "candidate", "baseline")
@@ -123,30 +123,84 @@ def complete_rows(rows, start, end, min_draws):
 def await_capture(process, log, scene):
     deadline = time.monotonic() + scene["startup_timeout"]
     start = end = None
+    report = None
+    at_end = False
+    pending_legacy = False
+    exited = False
+    captured = None
+    reject = scene.get("reject_pattern")
     # Let the writer emit the encoding marker, if it uses one.
     while log.stat().st_size < 2 and process.poll() is None and time.monotonic() < deadline:
         time.sleep(0.2)
     with log.open(encoding=log_encoding(log), errors="replace") as source:
-        while time.monotonic() < deadline:
+        while True:
+            if not exited and time.monotonic() >= deadline:
+                # The launcher may have exited during the last sleep.
+                if process.poll() is None:
+                    break
+                exited = True
             while True:
                 position = source.tell()
                 raw = source.readline()
-                if not raw.endswith("\n"):
+                if not raw:
+                    break
+                if not raw.endswith("\n") and not exited:
                     source.seek(position)
                     break
                 line = ANSI.sub("", raw)
-                reject = scene.get("reject_pattern")
                 if reject and reject.search(line):
                     raise ValueError(f"rejected log event: {line.strip()}")
+                # After exit the rest of the log can still invalidate a complete capture.
+                if captured is not None:
+                    continue
                 if start is None and scene["start_pattern"].search(line):
                     start = timestamp(line.split()[0]) + timedelta(seconds=scene["settle"])
                     end = start + timedelta(seconds=scene["duration"])
                     deadline = time.monotonic() + scene["settle"] + scene["duration"] + 15
-                elif end is not None and "times between presents over " in line:
-                    if timestamp(line.split()[0]) >= end:
-                        return start, end
-            if process.poll() is not None:
+                # With no settling time the start line can also open the first report.
+                marker = "times between presents over " in line
+                if pending_legacy and (marker or _starts_new_line(line)):
+                    captured = (start, end)
+                elif end is not None and marker:
+                    at = timestamp(line.split()[0])
+                    # windows() drops incomplete reports. Validate each marker
+                    # before replacing it, even within the boundary slack.
+                    if report is not None and next(windows(report), None) is None:
+                        if at_end or at > end:
+                            raise ValueError("missing final FPS report before the next presentation marker")
+                        raise ValueError("missing FPS report before the next presentation marker")
+                    if at > end:
+                        captured = (start, end)
+                    elif start <= at:
+                        report = [line]
+                        at_end = at == end
+                elif report is not None:
+                    report.append(line)
+                    # A continuation can finish the dropped count or the busy
+                    # share. At the exact endpoint there may be no later marker.
+                    if not at_end or ("dropped per frame:" not in line and _starts_new_line(line)):
+                        continue
+                    row = next(windows(report), None)
+                    # The old ending is also a possible wrap just before
+                    # "; the card ...". Only a record boundary settles it.
+                    pending_legacy = (
+                        row is not None and row["prep"] is not None and row["gpu_busy_pct"] is None
+                        and not any(_UNKNOWN_BUSY in joined for _, joined in _logical_lines(report))
+                    )
+                    if row is not None and not pending_legacy:
+                        captured = (start, end)
+            if exited:
+                if captured is not None:
+                    return captured
+                if pending_legacy and process.returncode == 0:
+                    return start, end
                 raise ValueError(f"launcher exited before capture completed ({process.returncode})")
+            if process.poll() is not None:
+                # The writer may have flushed a continuation between EOF and exit.
+                exited = True
+                continue
+            if captured is not None:
+                return captured
             time.sleep(0.2)
     raise ValueError("timed out waiting for the scene marker or complete capture")
 

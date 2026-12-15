@@ -7434,6 +7434,13 @@ mod tests {
         // 7d. `x + 4` (can wrap past 2^32!)
         let add4 = k.m.bin(k.b, Bin::Add, x, k4);
         let keep_add4 = umin(&mut k.m, add4, guard);
+        // 7e. `heap_bytes`' `(x << 4) | ((x >> 26) & 0xC)` (the place's 4-byte steps below the units)
+        let k26 = k.m.i32(26);
+        let kc = k.m.i32(0xc);
+        let high = k.m.bin(k.b, Bin::LShr, x, k26);
+        let place = k.m.bin(k.b, Bin::And, high, kc);
+        let placed = k.m.bin(k.b, Bin::Or, sh4, place);
+        let keep_placed = umin(&mut k.m, placed, guard);
 
         // Keep all results live via writes.
         let mut sink = c_fold;
@@ -7447,6 +7454,7 @@ mod tests {
             keep_sh4,
             keep_27,
             keep_add4,
+            keep_placed,
         ] {
             sink = k.m.bin(k.b, Bin::Add, sink, v);
         }
@@ -7457,7 +7465,7 @@ mod tests {
 
         // Count remaining UMin calls:
         // Kept: u1 (x, 606782), u2_outer (y, 606782), slot (x, 2097151),
-        //       keep_dyn, keep_sh4, keep_27, keep_add4 = 7 UMin calls total!
+        //       keep_dyn, keep_sh4, keep_27, keep_add4, keep_placed = 8 UMin calls total!
         // Folded away: c_fold, u1_outer, u2 (inner), t252_clamped, t253_clamped, zx_clamped = 6 removed!
         let umin_calls: Vec<(V, V)> = k.m.blocks[k.b]
             .body
@@ -7469,17 +7477,17 @@ mod tests {
             .collect();
         assert_eq!(
             umin_calls.len(),
-            7,
-            "expected exactly 7 remaining UMin calls (3 inner clamps + 4 hang guards), got {umin_calls:?}"
+            8,
+            "expected exactly 8 remaining UMin calls (3 inner clamps + 5 hang guards), got {umin_calls:?}"
         );
-        // Confirm all 4 Blackwell 0x7fffffc0 hang guards on unproven offsets survived!
+        // Confirm all 5 Blackwell 0x7fffffc0 hang guards on unproven offsets survived!
         let guard_calls = umin_calls
             .iter()
             .filter(|&&(_, b)| k.m.int_k(b) == Some((32, 0x7fff_ffc0)))
             .count();
         assert_eq!(
-            guard_calls, 4,
-            "all 4 unproven 0x7fffffc0 hang guards must be preserved, got {umin_calls:?}"
+            guard_calls, 5,
+            "all 5 unproven 0x7fffffc0 hang guards must be preserved, got {umin_calls:?}"
         );
         // Confirm no 999_999 clamp survived.
         assert!(

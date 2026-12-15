@@ -1860,33 +1860,53 @@ impl Store {
         };
         let Some([heaps, taken]) = heap_bytes else { return };
         let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+        while let Some(why) = drop_reason(self.limit, self.kept_bytes, Some(Room { free, asked })) {
+            let Some(bytes) = self.drop_oldest(frame, why) else { break };
             free += bytes;
         }
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
-        while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+        while let Some(why) = drop_reason(self.limit, self.kept_bytes, None) {
+            if self.drop_oldest(frame, why).is_none() {
                 break;
             }
         }
     }
 
-    /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    /// The least recently kept texture leaves the store (counted, for
+    /// `why`): its bytes, none with nothing kept.
+    fn drop_oldest(&mut self, frame: u64, why: crate::cardmem::KeptDrop) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
+        crate::cardmem::kept_dropped(why, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// The heaps' room at a look at the card ([`Store::trim`]): their free
+/// bytes (with those dropped that may not have gone yet) and the free bytes
+/// the card's target asks for.
+#[derive(Clone, Copy)]
+struct Room {
+    free: u64,
+    asked: u64,
+}
+
+/// Why the least recently kept texture leaves the store now, with the
+/// kept side's ceiling `limit` (zero: nothing is kept) and `kept` bytes
+/// kept, and the heaps' `room` at a look at the card; none: it stays. The
+/// ceiling is checked first, at every keep; the target only at a look.
+fn drop_reason(limit: u64, kept: u64, room: Option<Room>) -> Option<crate::cardmem::KeptDrop> {
+    use crate::cardmem::KeptDrop;
+    if limit == 0 || kept > limit {
+        return Some(KeptDrop::Ceiling);
+    }
+    room.filter(|r| r.free < r.asked).map(|_| KeptDrop::Target)
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling,
@@ -1950,6 +1970,39 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
 }
+
+#[cfg(test)]
+mod kept_drop_tests {
+    use super::{Room, drop_reason};
+    use crate::cardmem::KeptDrop;
+
+    const MB: u64 = 1 << 20;
+
+    /// A drop over the kept side's own ceiling is the ceiling's, also at a
+    /// look at the card where the heaps are short (the ceiling goes first):
+    /// only a kept side under its ceiling drops for the card's target.
+    #[test]
+    fn a_drop_is_the_ceilings_when_over_it_and_the_targets_only_under_it() {
+        let short = Some(Room { free: 10 * MB, asked: 50 * MB });
+        assert_eq!(drop_reason(320 * MB, 400 * MB, None), Some(KeptDrop::Ceiling));
+        assert_eq!(drop_reason(320 * MB, 400 * MB, short), Some(KeptDrop::Ceiling));
+        assert_eq!(drop_reason(320 * MB, 200 * MB, short), Some(KeptDrop::Target));
+        // No budget: the ceiling is zero and nothing is kept, whatever the
+        // heaps' room.
+        let roomy = Some(Room { free: 100 * MB, asked: 0 });
+        assert_eq!(drop_reason(0, 0, roomy), Some(KeptDrop::Ceiling));
+    }
+
+    /// Under the ceiling, with no look or with the room the target asks
+    /// for, nothing is dropped; at the ceiling is not over it.
+    #[test]
+    fn a_kept_side_under_its_ceiling_with_room_stays() {
+        assert_eq!(drop_reason(320 * MB, 200 * MB, None), None);
+        assert_eq!(drop_reason(320 * MB, 320 * MB, None), None);
+        assert_eq!(drop_reason(320 * MB, 200 * MB, Some(Room { free: 50 * MB, asked: 50 * MB })), None);
+    }
+}
+
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
