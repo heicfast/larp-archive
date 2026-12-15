@@ -513,7 +513,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
-        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(larp_gpu::sharpen::DEFAULT)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HdrOutput => larp_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
@@ -1625,6 +1625,17 @@ mod tests {
         env_values, env_with, file, get, hand_over, legacy_ui_size, lod_hold, lod_say, menu, parse, put,
         apply_draw_scale, lod_want_value, render_scale, scaled_draw_value, state, test_globals,
     };
+
+    // The strength the layer uses where none is set is one the menu offers,
+    // and the one it names as the default.
+    #[test]
+    fn the_sharpening_left_unset_is_the_choice_the_menu_names() {
+        let s = SETTINGS.iter().find(|s| s.key == "upscaler_sharpening").expect("sharpening setting exists");
+        let named = s.target.layer_default().expect("a layer option names its default");
+        let choice = s.choices.iter().find(|c| c.text == named).expect("the default is one of the choices");
+        assert_eq!(choice.value, larp_gpu::sharpen::DEFAULT);
+        assert!(s.choices.iter().any(|c| c.text == "off" && c.value == 0.0), "off stays a choice");
+    }
 
     #[test]
     fn the_render_scale_left_to_the_title_reads_as_the_console_default() {

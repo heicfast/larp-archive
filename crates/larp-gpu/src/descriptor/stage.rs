@@ -1949,7 +1949,17 @@ struct Mine {
     heap_told: u64,
 }
 
-static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
+impl Drop for Mine {
+    fn drop(&mut self) {
+        // Only unused slots return immediately. The set's
+        // own Drop retires its views after this free-list guard is gone.
+        if !self.slots.is_empty() && let Some(heap) = heap() {
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).append(&mut self.slots);
+        }
+    }
+}
+
+static MINES: Mutex<Vec<Weak<Mutex<Mine>>>> = Mutex::new(Vec::new());
 
 thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
@@ -1962,7 +1972,7 @@ thread_local! {
             heap: Vec::new(),
             heap_told: u64::MAX,
         }));
-        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
+        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&mine));
         mine
     };
 }
@@ -2275,10 +2285,13 @@ fn sweep_table_incremental(
 /// the sets of threads that make views no more. Called before a submission
 /// starts, by the thread that submits.
 pub(crate) fn sweep() {
+    sweep_at(crate::frame::current());
+}
+
+fn sweep_at(frame: u64) {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
     static TABLE_CURSOR: AtomicUsize = AtomicUsize::new(0);
     static PLACED_CURSOR: AtomicUsize = AtomicUsize::new(0);
-    let frame = crate::frame::current();
     let last = SWEPT.load(Relaxed);
     if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
@@ -2318,7 +2331,21 @@ pub(crate) fn sweep() {
         retire_all(retired);
     }
     // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // Release the registry before locking a mine or dropping its last strong
+    // reference: a worker can exit while the sweep holds that reference.
+    let mines = {
+        let mut registry = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::with_capacity(registry.len());
+        registry.retain(|entry| {
+            if let Some(mine) = entry.upgrade() {
+                live.push(mine);
+                true
+            } else {
+                false
+            }
+        });
+        live
+    };
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
         if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
@@ -2875,6 +2902,65 @@ mod tests {
         let ready = order.ready();
         assert_eq!(ready.len(), 40);
         assert!(ready.len() >= REAPED_FROM);
+    }
+
+    #[test]
+    fn sweep_prunes_exited_threads_and_keeps_the_live_mine() {
+        let name = "sweep_prunes_exited_threads_and_keeps_the_live_mine";
+        crate::host::alone_in_process::alone(module_path!(), name, &[], || {
+            let live = MINE.with(Arc::downgrade);
+            let dead = std::thread::spawn(|| MINE.with(Arc::downgrade)).join().unwrap();
+            assert_eq!(MINES.lock().unwrap().len(), 2);
+            sweep_at(SWEEP_FRAMES);
+            let registry = MINES.lock().unwrap();
+            assert_eq!(registry.len(), 1);
+            assert!(registry[0].ptr_eq(&live));
+            assert!(dead.upgrade().is_none());
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device for the staging heap"]
+    fn thread_exit_returns_only_unused_slots_after_the_last_mine_reference() {
+        let name = "thread_exit_returns_only_unused_slots_after_the_last_mine_reference";
+        crate::host::alone_in_process::alone(module_path!(), name, &[], || {
+            let Some(host) = crate::host::host() else {
+                eprintln!("skipped: no host GPU here");
+                return;
+            };
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: BLOCK,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            };
+            // SAFETY: the live device creates a heap of BLOCK descriptors of the requested type.
+            let object: ID3D12DescriptorHeap = unsafe { host.device.CreateDescriptorHeap(&desc) }.unwrap();
+            // SAFETY: object is live and step is queried for its descriptor type.
+            let (start, step) = unsafe {
+                (object.GetCPUDescriptorHandleForHeapStart(), host.device.GetDescriptorHandleIncrementSize(desc.Type))
+            };
+            use_region(&object, start.ptr, step, 0, BLOCK, None, None);
+            assert!(region_in(&object));
+            let heap = heap().unwrap();
+            for held_by_sweep in [false, true] {
+                let (used, set, held) = std::thread::spawn(move || {
+                    let (used, set) = with_mine(|mine| (mine.slot(heap).unwrap(), Arc::downgrade(&mine.set)));
+                    let held = held_by_sweep.then(|| MINES.lock().unwrap().last().unwrap().upgrade().unwrap());
+                    (used, set, held)
+                }).join().unwrap();
+                if held_by_sweep {
+                    assert!(heap.free.lock().unwrap().is_empty());
+                    assert!(set.upgrade().is_some());
+                }
+                drop(held);
+                let mut free = heap.free.lock().unwrap();
+                free.sort_unstable();
+                assert_eq!(*free, (0..BLOCK).filter(|&slot| slot != used).collect::<Vec<_>>());
+                assert!(set.upgrade().is_none());
+                free.push(used);
+            }
+        });
     }
 
     #[test]

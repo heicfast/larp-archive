@@ -1067,6 +1067,26 @@ impl Ui {
         on_map
     }
 
+    /// Lets go of the buttons a move's `wparam` no longer has down. Without
+    /// mouse capture a button let go outside the window sends that window no
+    /// `WM_*BUTTONUP`, so the next move back inside is the first word of it.
+    fn drop_released(&mut self, wparam: usize) {
+        const MK_LBUTTON: usize = 0x0001;
+        const MK_RBUTTON: usize = 0x0002;
+        const MK_MBUTTON: usize = 0x0010;
+        if wparam & MK_LBUTTON == 0 {
+            self.lmb = None;
+            self.swallow_lmb = false;
+        }
+        if wparam & MK_RBUTTON == 0 {
+            self.swallow_rmb = false;
+        }
+        if wparam & MK_MBUTTON == 0 {
+            self.mmb = None;
+            self.swallow_mmb = false;
+        }
+    }
+
     /// A move to `(x, y)`: the drag it makes, if any, from `prev_norm`.
     fn moved(&mut self, x: i32, y: i32, norm: [f32; 2]) -> Option<(i32, i32, [f32; 2])> {
         let mut out = None;
@@ -1288,6 +1308,7 @@ pub(crate) fn on_message(generation: u64, hwnd: HWND, message: u32, wparam: usiz
     let now = now_us();
     match message {
         wm::WM_MOUSEMOVE => {
+            ui.drop_released(wparam);
             let Some((norm, ui_norm)) = norms else {
                 return false;
             };
@@ -2462,6 +2483,35 @@ mod tests {
         });
         assert_eq!(ui.moved(105, 100, [0.2, 0.1]), Some((5, 0, [0.1, 0.1])));
         assert_eq!(ui.moved(107, 103, [0.3, 0.2]), Some((2, 3, [0.2, 0.1])));
+    }
+
+    #[test]
+    fn a_button_let_go_outside_the_window_ends_its_drag_at_the_next_move() {
+        // WM_MOUSEMOVE's wparam: MK_LBUTTON 0x0001, MK_RBUTTON 0x0002, MK_MBUTTON 0x0010.
+        let dragging = |x| Held {
+            origin: (100, 100),
+            last: (x, 100),
+            last_norm: [0.5, 0.5],
+            dragged: true,
+        };
+        let mut ui = Ui::new();
+        ui.lmb = Some(dragging(120));
+        ui.mmb = Some(dragging(120));
+        ui.swallow_lmb = true;
+        ui.swallow_rmb = true;
+        ui.swallow_mmb = true;
+
+        // Left still down: its drag goes on; middle and right were let go.
+        ui.drop_released(0x0001);
+        assert!(ui.lmb.is_some() && ui.swallow_lmb);
+        assert!(ui.mmb.is_none() && !ui.swallow_mmb && !ui.swallow_rmb);
+        assert_eq!(ui.moved(130, 100, [0.6, 0.5]), Some((10, 0, [0.5, 0.5])));
+
+        // Left let go outside the window: a move back in drags nothing, and the
+        // next press on the map is not swallowed.
+        ui.drop_released(0);
+        assert!(ui.lmb.is_none() && !ui.swallow_lmb);
+        assert_eq!(ui.moved(150, 100, [0.7, 0.5]), None);
     }
 
     #[test]

@@ -14608,6 +14608,22 @@ impl<'a> Lower<'a> {
         (in_heap, slot, offset)
     }
 
+    /// Where the bytes of a [`super::shader::BYTES_IN_HEAP`] word `entry`
+    /// begin in the heap view, in the current block: its 16-byte units and
+    /// the steps of 4 bytes of [`super::shader::BYTES_PLACE`].
+    fn heap_bytes(&mut self, entry: V) -> V {
+        // The place's steps land on bits 2..3; the units' shift drops the flag and the place.
+        const PLACE_AT: u32 = super::shader::BYTES_PLACE.trailing_zeros() - 2;
+        let c = self.cur;
+        let four = self.s.m.i32(4);
+        let units = self.s.m.bin(c, Bin::Shl, entry, four);
+        let at = self.s.m.i32(PLACE_AT);
+        let high = self.s.m.bin(c, Bin::LShr, entry, at);
+        let mask = self.s.m.i32(super::shader::BYTES_PLACE >> PLACE_AT);
+        let place = self.s.m.bin(c, Bin::And, high, mask);
+        self.s.m.bin(c, Bin::Or, units, place)
+    }
+
     /// Whether a descriptor `src` picks from is loaded through a root
     /// parameter of type `root` (`all`: every leaf of `src`).
     fn through_root(&self, src: &Source, root: RootType, all: bool) -> bool {
@@ -15324,10 +15340,11 @@ impl<'a> Lower<'a> {
 
     /// [`Self::view_shift_bounded`] of `index`, the word of `src`: the `t253`
     /// (`SLOT_SHIFTS`) dword of the word's slot (`shift_at`), or on raw SRVs
-    /// (`allow_in_heap == true`) `entry << 4` when bit 31 (`BYTES_IN_HEAP`)
-    /// is set. A tabled word is masked with `0xCFFF_FFFF` first: bits
-    /// `28..29` (the shift the layer packed into it) are cleared and bit 31
-    /// is kept for `in_heap` / `UMin`.
+    /// (`allow_in_heap == true`) where its bytes begin in the heap view
+    /// ([`Self::heap_bytes`]) when bit 31 (`BYTES_IN_HEAP`) is set. A tabled
+    /// word is masked with `0xCFFF_FFFF` for its slot: bits `28..29` (the
+    /// shift the layer packed into it) are cleared and bit 31 is kept for
+    /// `in_heap` / `UMin`.
     ///
     /// The packed bits are not read. They hold the slot's shift as it was
     /// when the layer built the table word, while the heap slot and its
@@ -15361,8 +15378,7 @@ impl<'a> Lower<'a> {
         let res = if !allow_in_heap {
             (shift, super::shader::CONSTANTS_REACH as u32)
         } else {
-            let four = self.s.m.i32(4);
-            let offset = self.s.m.bin(c, Bin::Shl, index, four);
+            let offset = self.heap_bytes(index);
             let v = self.s.m.select(c, in_heap, offset, shift);
             (v, super::shader::CONSTANTS_REACH as u32)
         };

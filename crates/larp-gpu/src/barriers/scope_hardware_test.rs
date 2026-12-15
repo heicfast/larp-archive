@@ -587,7 +587,9 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
     const DISCARD: u32 = 1;
     const WRITTEN: usize = 512;
     for (what, desc, to, flags, zero) in [
-        ("no discard", shaped(false, typed, ua), UNORDERED, 0, false),
+        // Non-renderable (typeless) so #6604 does not add ALLOW_RENDER_TARGET,
+        // which forbids CopyTextureRegion on an uninitialized placed RT without Discard (ID 1422).
+        ("no discard", shaped(false, typeless, ua), UNORDERED, 0, false),
         (
             "target, unordered",
             shaped(false, typed, rt | ua),

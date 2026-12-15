@@ -296,7 +296,12 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     host.send_late(queue, |submitted| execute_locked(host, submitted, lists, queue));
 }
 
-fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], queue: usize) -> usize {
+fn execute_locked(
+    host: &super::Host,
+    submitted: &mut super::LockedSubmission<'_>,
+    lists: &[This],
+    queue: usize,
+) -> usize {
     let n = lists.len();
     if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
         let (taken, order) = crate::list::detach(lists);
@@ -314,12 +319,101 @@ fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], 
     };
     let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
     let bounds = plan_bounds(&sums);
+    execute_groups(
+        submitted,
+        &bounds,
+        super::SubmissionPrep::next_group,
+        super::SubmissionPrep::end_empty,
+        |submitted, range| {
+            let (taken, order) = crate::list::detach(&lists[range]);
+            host.execute_late_locked(submitted, taken, order, queue, [0; 2])
+        },
+    )
+}
+
+fn execute_groups(
+    submitted: &mut super::LockedSubmission<'_>,
+    bounds: &[usize],
+    mut begin: impl FnMut() -> super::SubmissionPrep,
+    mut end_empty: impl FnMut(super::SubmissionPrep),
+    mut detach_and_send: impl FnMut(&mut super::LockedSubmission<'_>, std::ops::Range<usize>) -> usize,
+) -> usize {
     let mut total_lists = 0;
     for pair in bounds.windows(2) {
-        let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
-        total_lists += host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
+        // The first nonempty group owns the sweep, lock and planning time.
+        // Later groups start after the previous join, before detaching.
+        let next_group = total_lists != 0;
+        if next_group {
+            submitted.prep = begin();
+        }
+        let sent = detach_and_send(submitted, pair[0]..pair[1]);
+        // submit_locked closes nonempty groups. send_late closes an
+        // entirely empty submission, including any leading empty groups.
+        if next_group && sent == 0 {
+            end_empty(submitted.prep);
+        }
+        total_lists += sent;
     }
     total_lists
+}
+
+#[cfg(test)]
+mod preparing_tests {
+    use super::super::{LockedSubmission, SubmissionPrep};
+    use std::cell::Cell;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn split_diagnostics_bracket_detach_even_when_the_group_is_empty() {
+        let called = Instant::now();
+        let at = |us| called + Duration::from_micros(us);
+        for counts in [[1, 2], [1, 0], [0, 2], [0, 0]] {
+            let lock = Mutex::new([0; 2]);
+            let mut submission = LockedSubmission {
+                submitted: lock.lock().unwrap(),
+                prep: SubmissionPrep::new(called).acquired(at(2), at(5)),
+            };
+            // lock_submission already began the first interval. Only the
+            // host send and the diagnostic clock are simulated here.
+            let entered = Cell::new(Some(at(2)));
+            let clock = Cell::new(at(5));
+            let mut empty_ends = 0;
+            let sent = super::execute_groups(
+                &mut submission,
+                &[0, 1, 2],
+                || {
+                    assert_eq!(entered.replace(Some(clock.get())), None);
+                    SubmissionPrep::new(clock.get())
+                },
+                |prep| {
+                    assert_eq!(entered.take(), Some(at(10)));
+                    assert_eq!(prep.diagnostic_us(clock.get()), (0, 30));
+                    empty_ends += 1;
+                },
+                |submitted, range| {
+                    let later = range.start == 1 && counts[0] != 0;
+                    assert_eq!(entered.get(), Some(if later { at(10) } else { at(2) }));
+                    clock.set(if range.start == 0 { at(10) } else { at(40) });
+                    let n = counts[range.start];
+                    if n == 0 {
+                        let (_, order) = crate::list::detach(&[std::ptr::null()]);
+                        return order.len();
+                    }
+                    if later {
+                        assert_eq!(submitted.prep.diagnostic_us(at(42)), (0, 32));
+                        assert_eq!(submitted.prep.preparing_us(at(45)), 35);
+                    }
+                    entered.set(None); // submit_locked ends a nonempty group.
+                    n
+                },
+            );
+            assert_eq!(sent, counts[0] + counts[1]);
+            assert_eq!(empty_ends, usize::from(counts == [1, 0]));
+            // Only an entirely empty submission is left for send_late.
+            assert_eq!(entered.get().is_some(), sent == 0);
+        }
+    }
 }
 
 #[cfg(test)]

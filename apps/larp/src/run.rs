@@ -21,8 +21,9 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
-    let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = larp_loader::prepare(&original)?;
+    let prepared = larp_loader::prepare_owned(
+        std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?,
+    )?;
     let original_hash = prepared.original_hash.clone();
     let hash = prepared.original_hash.to_hex();
     let build = larp_game::identify(&hash);
@@ -59,10 +60,8 @@ pub fn run(
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
 
-    // The program is mapped from the copy `load` wrote: the file's bytes
-    // and their patched copy are not read again, and were held for the
-    // whole run (two blocks of 114.7 MB each for the title, in
-    // physical memory: one run's memory map).
+    // The mapped image is backed by the file `load` wrote. Only the optional
+    // virtual HUD needs the unpatched bytes, which it reads again on demand.
     drop(prepared);
     larp_hle::runtime::set_main_image(image.base());
     larp_hle::runtime::set_image_path(image.base(), exe);
@@ -246,6 +245,7 @@ pub fn run(
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
+                let original = read_hud_original(exe, &original_hash)?;
                 crate::hud_virtual::install(image.base(), &hash, &original, res)?;
                 size
             } else {
@@ -261,7 +261,6 @@ pub fn run(
     } else if matches!(console, Console::SeriesS) {
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
     }
-    drop(original);
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
@@ -271,7 +270,7 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
-    crate::subrender::recording_threads(&hash, image.base());
+    crate::subrender::recording_threads(&hash, image.base()).map_err(anyhow::Error::msg)?;
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
@@ -354,6 +353,49 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     drop(_title_watchdog);
     println!("title exited with {code}");
+    Ok(())
+}
+
+fn read_hud_original(exe: &Path, original_hash: &blake3::Hash) -> Result<Vec<u8>> {
+    let original = std::fs::read(exe)
+        .with_context(|| format!("re-reading {} for virtual HUD", exe.display()))?;
+    anyhow::ensure!(
+        blake3::hash(&original) == *original_hash,
+        "virtual HUD: executable changed on disk during startup, restart the title"
+    );
+    Ok(original)
+}
+
+#[cfg(test)]
+#[test]
+fn virtual_hud_requires_the_original_bytes_after_owned_preparation() -> Result<()> {
+    use larp_pe::layout;
+    use std::io::Write;
+
+    // A PE32+ header without sections or directories. Preparation sets the DLL flag.
+    let mut original = vec![0; 0x200];
+    original[..2].copy_from_slice(b"MZ");
+    original[layout::DOS_E_LFANEW] = 0x40;
+    original[0x40..0x44].copy_from_slice(b"PE\0\0");
+    original[0x44..0x46].copy_from_slice(&larp_pe::MACHINE_AMD64.to_le_bytes());
+    original[0x54..0x56].copy_from_slice(&240u16.to_le_bytes());
+    original[0x58..0x5a].copy_from_slice(&0x20bu16.to_le_bytes());
+
+    let exe = std::env::temp_dir().join(format!("larp-hud-original-{}", std::process::id()));
+    std::fs::File::create_new(&exe)?.write_all(&original)?;
+    let borrowed = larp_loader::prepare(&original)?;
+    let prepared = larp_loader::prepare_owned(std::fs::read(&exe)?)?;
+    assert_eq!(prepared.bytes, borrowed.bytes);
+    assert_eq!(prepared.original_hash, borrowed.original_hash);
+    assert_ne!(prepared.bytes, original);
+
+    let matching = read_hud_original(&exe, &prepared.original_hash);
+    std::fs::write(&exe, &prepared.bytes)?;
+    let changed = read_hud_original(&exe, &prepared.original_hash);
+    std::fs::remove_file(exe)?;
+    assert_eq!(matching?, original);
+    let error = changed.expect_err("the patched image must not pass as the original");
+    assert!(error.to_string().contains("executable changed"), "{error}");
     Ok(())
 }
 
