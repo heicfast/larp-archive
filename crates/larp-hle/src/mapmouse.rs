@@ -225,14 +225,25 @@ static DRAG_STEP: Mutex<Option<DragStep>> = Mutex::new(None);
 static INPUT_GENERATION: AtomicU64 = AtomicU64::new(0);
 static UI: Mutex<Ui> = Mutex::new(Ui::new());
 
+#[derive(Clone, Copy)]
+struct GetterCaller {
+    handler: u64,
+    generation: u64,
+}
+
+impl GetterCaller {
+    const NONE: Self = Self { handler: 0, generation: 0 };
+}
+
 struct MapCamCall {
     ret: u64,
     handler: u64,
+    generation: u64,
 }
 
 thread_local! {
     /// Only the update calls the getter. A bind is not its caller.
-    static GETTER_HANDLER: Cell<u64> = const { Cell::new(0) };
+    static GETTER_CALLER: Cell<GetterCaller> = const { Cell::new(GetterCaller::NONE) };
     /// Save the caller with each return address across nested getter calls.
     static MAP_CAM_CALLS: RefCell<Vec<MapCamCall>> = const { RefCell::new(Vec::new()) };
 }
@@ -556,14 +567,15 @@ fn discard_map_inputs() {
     *ui = Ui::new();
     *drag = None;
     WHEEL_DELTA.store(0, Ordering::Relaxed);
-    // Release pairs with active_input_generation: a new generation cannot see the old activity.
+    // Release pairs with active_input_generation and map_cam_returned: a new generation cannot see
+    // the old activity or stale getter calls.
     INPUT_GENERATION.fetch_add(1, Ordering::Release);
 }
 
 fn forget_map() {
     discard_map_inputs();
     LIVE_MAP_HANDLER.store(0, Ordering::Relaxed);
-    GETTER_HANDLER.set(0);
+    GETTER_CALLER.set(GetterCaller::NONE);
     CURSOR_ACTIVE.store(false, Ordering::Relaxed);
     MAP_CURSOR_AT.store(0, Ordering::Relaxed);
 }
@@ -603,7 +615,17 @@ unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
     let handler = unsafe { (*regs).rcx };
     // SAFETY: the update runs on the map thread with this handler live.
     let bound = unsafe { observe_map_handler(handler) };
-    GETTER_HANDLER.set(if bound { handler } else { 0 });
+    let caller = if bound {
+        GetterCaller {
+            handler,
+            // Acquire pairs with discard_map_inputs' Release so a same-address rebind has a new
+            // generation.
+            generation: INPUT_GENERATION.load(Ordering::Acquire),
+        }
+    } else {
+        GetterCaller::NONE
+    };
+    GETTER_CALLER.set(caller);
 }
 
 /// # Safety
@@ -658,9 +680,11 @@ unsafe extern "C" fn map_get_cam_before(regs: *mut Regs) {
     if after == 0 {
         return;
     }
+    let GetterCaller { handler, generation } = GETTER_CALLER.replace(GetterCaller::NONE);
     let call = MapCamCall {
         ret: regs.ret,
-        handler: GETTER_HANDLER.replace(0),
+        handler,
+        generation,
     };
     MAP_CAM_CALLS.with(|c| c.borrow_mut().push(call));
     regs.ret = after as u64;
@@ -812,14 +836,20 @@ fn take_map_inputs() -> (Option<DragStep>, i32) {
 /// The after-stub supplies the getter result and a writable return slot
 /// while the title's map update is still executing.
 unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
-    let Some(MapCamCall { ret, handler }) = MAP_CAM_CALLS.with(|c| c.borrow_mut().pop()) else {
+    let Some(call) = MAP_CAM_CALLS.with(|c| c.borrow_mut().pop()) else {
         crate::hook_return_lost("the map camera hook (mapmouse)");
     };
+    let MapCamCall { ret, handler, generation } = call;
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
     // A foreign or superseded call owns neither the publication nor pending input.
-    if handler == 0 || LIVE_MAP_HANDLER.load(Ordering::Relaxed) != handler as usize {
+    // Acquire pairs with discard_map_inputs' Release so unbind+rebind at the same address is
+    // rejected.
+    if handler == 0
+        || LIVE_MAP_HANDLER.load(Ordering::Relaxed) != handler as usize
+        || INPUT_GENERATION.load(Ordering::Acquire) != generation
+    {
         return;
     }
     // Acquire pairs with install's Release of the matching image base.
@@ -1641,10 +1671,7 @@ mod tests {
             }
             assert!(!is_map_active());
 
-            let mut ready = visible_camera();
-            ready.0[0x3cc] = 1; // interior: zoom in cancels pan without calling the title
-            ready.0[0x350] = 1;
-            ready.0[0x478] = 2;
+            let mut ready = ready_interior_camera();
             let camera = ready.0.as_mut_ptr() as u64;
             next[0x30 / 8] = 0;
             regs.rcx = next.as_ptr() as u64;
@@ -2025,6 +2052,264 @@ mod tests {
             assert_eq!(LIVE_MAP_HANDLER.load(Ordering::Relaxed), 0);
             assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
             assert!(!is_map_active());
+        });
+    }
+
+    fn ready_interior_camera() -> Camera {
+        let mut ready = visible_camera();
+        ready.0[0x3cc] = 1; // interior: zoom in cancels pan without calling the title
+        ready.0[0x350] = 1;
+        ready.0[0x478] = 2;
+        ready
+    }
+
+    fn queue_left_click(generation: u64) {
+        // Clear any opening `swallow_lmb` from a physically held host LMB before the click.
+        assert!(on_message(generation, std::ptr::null_mut(), wm::WM_LBUTTONUP, 0, 0));
+        assert!(on_message(generation, std::ptr::null_mut(), wm::WM_LBUTTONDOWN, 1, 0));
+        assert!(on_message(generation, std::ptr::null_mut(), wm::WM_LBUTTONUP, 0, 0));
+    }
+
+    /// # Safety
+    /// `same` remains live, aligned, and pinned until the getter call returns.
+    unsafe fn start_empty_holder_getter(same: &mut [u64; 10], regs: &mut Regs, ret: u64) -> u64 {
+        same[0x30 / 8] = 0;
+        same[0x48 / 8] = 0x30000;
+        regs.rcx = same.as_ptr() as u64;
+        // SAFETY: `same` is live and points to an empty camera holder.
+        unsafe { map_update_entered(regs) };
+        regs.ret = ret;
+        // SAFETY: `regs` models a live getter call with a writable return slot.
+        unsafe { map_get_cam_before(regs) };
+        assert_eq!(regs.ret, 456);
+        regs.ret
+    }
+
+    /// # Safety
+    /// `same` and `holder` (and any camera inside `holder`) stay live across the rebind.
+    unsafe fn rebind_same_address(
+        same: &mut [u64; 10],
+        regs: &mut Regs,
+        holder: &[u64; 3],
+        clock_us: u64,
+    ) {
+        same[0x48 / 8] = 0;
+        regs.rcx = same.as_ptr() as u64;
+        // SAFETY: `same` is live as its binding ends.
+        unsafe { map_unbind_or_dtor_entered(regs) };
+        same[0x30 / 8] = holder.as_ptr() as u64;
+        same[0x48 / 8] = 0x30000;
+        MAP_CLOCK_US.set(Some(clock_us));
+        // SAFETY: `same` and `holder` are live as the same address rebinds.
+        unsafe { map_bind_entered(regs) };
+    }
+
+    #[test]
+    fn same_address_rebind_old_null_getter_preserves_new_pulses() {
+        with_wheel_map(|handler, regs, _| {
+            let mut same = *handler;
+            // SAFETY: `same` stays live and pinned throughout the test.
+            let mut old_slot = unsafe { start_empty_holder_getter(&mut same, regs, 123) };
+
+            let visible = visible_camera();
+            let visible_holder = [0_u64, 0, visible.0.as_ptr() as u64];
+            // SAFETY: `same`, `visible_holder`, and `visible` stay live across rebind.
+            unsafe { rebind_same_address(&mut same, regs, &visible_holder, 20) };
+            assert!(is_map_active());
+
+            std::thread::spawn(|| {
+                MAP_CLOCK_US.set(Some(25));
+                let generation = current_generation();
+                queue_left_click(generation);
+                if wheel_only() {
+                    assert!(wheel_up(generation));
+                }
+            })
+            .join()
+            .expect("second thread queued fresh map pulses");
+
+            count_title_reads();
+            // SAFETY: `old_slot` is writable and matches the stale getter call.
+            unsafe { map_cam_returned(0, &mut old_slot) };
+            assert_eq!(old_slot, 123);
+            assert_eq!(TITLE_READS.get(), 0);
+            assert!(is_map_active());
+            assert_eq!(PUBLISHED_ACTIVE_US.load(Ordering::Relaxed), 20);
+
+            MAP_CLOCK_US.set(Some(30));
+            // SAFETY: the rebound handler and its visible camera are live.
+            unsafe {
+                map_update_entered(regs);
+                getter_returns(regs, visible.0.as_ptr() as u64);
+            }
+            assert!(is_map_active());
+            MAP_CLOCK_US.set(Some(30 + 8_000));
+            let polled = pad();
+            assert!(polled.a, "left click must survive old null getter after same-address rebind");
+            if wheel_only() {
+                assert!(
+                    polled.right_trigger,
+                    "wheel-only +120 pulse must survive old null getter after same-address rebind"
+                );
+            }
+
+            {
+                let mut ui = lock(&UI);
+                ui.on_map = true;
+                ui.swallow_lmb = true;
+                ui.pulses.clear();
+            }
+            queue_left_click(current_generation());
+            {
+                let ui = lock(&UI);
+                assert!(!ui.swallow_lmb);
+                assert!(ui.pulses.iter().any(|p| p.press == Press::A));
+            }
+            MAP_CLOCK_US.set(Some(30 + 16_000));
+            assert!(pad().a);
+        });
+    }
+
+    #[test]
+    fn same_address_rebind_old_ready_getter_is_ignored_for_active_and_inactive_rebinds() {
+        with_wheel_map(|handler, regs, _| {
+            let mut same = *handler;
+            let mut ready = ready_interior_camera();
+
+            // Active same-address rebind keeps queued inputs, timestamp, and camera state.
+            // SAFETY: `same` stays live and pinned throughout the test.
+            let mut active_slot = unsafe { start_empty_holder_getter(&mut same, regs, 123) };
+            let visible = visible_camera();
+            let visible_holder = [0_u64, 0, visible.0.as_ptr() as u64];
+            // SAFETY: `same`, `visible_holder`, and `visible` stay live across rebind.
+            unsafe { rebind_same_address(&mut same, regs, &visible_holder, 20) };
+            assert!(is_map_active());
+
+            let generation = current_generation();
+            on_touchpad_drag(generation, 0.0001, 0.0);
+            on_touchpad_zoom(generation, 120);
+            queue_left_click(generation);
+            if wheel_only() {
+                assert!(wheel_up(generation));
+            }
+
+            MAP_CLOCK_US.set(Some(100));
+            count_title_reads();
+            // SAFETY: `ready` and `active_slot` are valid for the stale getter return.
+            unsafe { map_cam_returned(ready.0.as_mut_ptr() as u64, &mut active_slot) };
+            assert_eq!(active_slot, 123);
+            assert_eq!(TITLE_READS.get(), 0);
+            assert_eq!(PUBLISHED_ACTIVE_US.load(Ordering::Relaxed), 20);
+            assert_eq!((ready.0[0x350], ready.0[0x478]), (1, 2));
+            let (drag, wheel) = take_map_inputs();
+            assert_eq!(drag.expect("active drag must remain queued").cur_norm, [0.5001, 0.5]);
+            assert_eq!(wheel, 120);
+            MAP_CLOCK_US.set(Some(20 + 8_000));
+            let polled = pad();
+            assert!(polled.a, "active rebind left click must remain queued");
+            if wheel_only() {
+                assert!(polled.right_trigger, "active rebind wheel pulse must remain queued");
+            }
+
+            // Inactive/closed same-address rebind must stay inactive on stale ready getter return.
+            MAP_CLOCK_US.set(Some(150));
+            // SAFETY: `same` stays live and pinned throughout the test.
+            let mut inactive_slot = unsafe { start_empty_holder_getter(&mut same, regs, 789) };
+            let mut hidden = visible_camera();
+            hidden.0[0x153] = 0;
+            let hidden_holder = [0_u64, 0, hidden.0.as_ptr() as u64];
+            // SAFETY: `same`, `hidden_holder`, and `hidden` stay live across rebind.
+            unsafe { rebind_same_address(&mut same, regs, &hidden_holder, 200) };
+            assert!(!is_map_active());
+            assert_eq!(PUBLISHED_ACTIVE_US.load(Ordering::Relaxed), 0);
+
+            count_title_reads();
+            // SAFETY: `ready` and `inactive_slot` are valid for the stale getter return.
+            unsafe { map_cam_returned(ready.0.as_mut_ptr() as u64, &mut inactive_slot) };
+            assert_eq!(inactive_slot, 789);
+            assert_eq!(TITLE_READS.get(), 0);
+            assert!(!is_map_active());
+            assert_eq!(PUBLISHED_ACTIVE_US.load(Ordering::Relaxed), 0);
+            assert_eq!((ready.0[0x350], ready.0[0x478]), (1, 2));
+        });
+    }
+
+    #[test]
+    fn same_generation_opening_retry_keeps_inputs_and_ready_or_null_handles_them() {
+        with_wheel_map(|handler, regs, cam| {
+            let mut same = *handler;
+            same[0x30 / 8] = 0;
+            regs.rcx = same.as_ptr() as u64;
+            // SAFETY: `same` and the opening fixture camera `cam` remain live.
+            unsafe {
+                map_update_entered(regs);
+                getter_returns(regs, cam);
+            }
+            assert!(is_map_active());
+
+            let generation = current_generation();
+            queue_left_click(generation);
+            if wheel_only() {
+                assert!(wheel_up(generation));
+            }
+            on_touchpad_drag(generation, 0.0001, 0.0);
+            on_touchpad_zoom(generation, 120);
+
+            // Opening camera (`+0x450 != 0`) in the same generation keeps all queued inputs intact.
+            MAP_CLOCK_US.set(Some(20));
+            // SAFETY: `same` and `cam` stay live on the retry update.
+            unsafe {
+                map_update_entered(regs);
+                getter_returns(regs, cam);
+            }
+            assert_eq!(current_generation(), generation);
+            assert!(is_map_active());
+            assert!(lock(&DRAG_STEP).is_some());
+            assert_eq!(WHEEL_DELTA.load(Ordering::Relaxed), 120);
+            MAP_CLOCK_US.set(Some(20 + 8_000));
+            let opening_pad = pad();
+            assert!(opening_pad.a);
+            if wheel_only() {
+                assert!(opening_pad.right_trigger);
+            }
+
+            // Ready camera (`+0x450 == 0`) in the same generation consumes and delivers inputs.
+            let mut ready = ready_interior_camera();
+            MAP_CLOCK_US.set(Some(8_030));
+            // SAFETY: `same` and writable `ready` stay live across the ready update.
+            unsafe {
+                map_update_entered(regs);
+                getter_returns(regs, ready.0.as_mut_ptr() as u64);
+            }
+            assert_eq!(current_generation(), generation);
+            assert_eq!((ready.0[0x350], ready.0[0x478]), (0, 0));
+            assert_eq!(take_map_inputs(), (None, 0));
+            MAP_CLOCK_US.set(Some(8_030 + 8_000));
+            let ready_pad = pad();
+            assert!(ready_pad.a);
+            if wheel_only() {
+                assert!(ready_pad.right_trigger);
+            }
+
+            // Same-generation null getter still discards queued inputs and closes map activity.
+            queue_left_click(generation);
+            if wheel_only() {
+                assert!(wheel_up(generation));
+            }
+            on_touchpad_drag(generation, 0.0001, 0.0);
+            on_touchpad_zoom(generation, 120);
+            MAP_CLOCK_US.set(Some(16_040));
+            // SAFETY: `same` stays live while returning a null camera.
+            unsafe {
+                map_update_entered(regs);
+                getter_returns(regs, 0);
+            }
+            assert!(!is_map_active());
+            assert_ne!(INPUT_GENERATION.load(Ordering::Relaxed), generation);
+            assert_eq!(take_map_inputs(), (None, 0));
+            MAP_CLOCK_US.set(Some(16_040 + 8_000));
+            assert!(lock(&UI).pulses.is_empty());
+            assert_eq!(pad(), MapPad::default());
         });
     }
 
