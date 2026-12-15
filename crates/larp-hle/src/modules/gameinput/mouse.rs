@@ -35,6 +35,8 @@ use crate::vehicle::Seat;
 
 #[cfg(windows)]
 mod pad_cursor;
+#[cfg(windows)]
+mod raw_thread;
 
 #[cfg(windows)]
 pub(crate) use pad_cursor::{on_controller_gesture, on_settings_opened};
@@ -1564,8 +1566,63 @@ fn parse_soft_trigger_scale(entries: &HashMap<String, String>) -> f32 {
         .clamp(0.05, 0.95)
 }
 
+/// Radians per mouse count for the direct camera from `controls.ini`
+/// (`aim_sensitivity`, or VODKA's `AimSensitivity`): `None` when unset or
+/// out of `0.00005..=0.05`, so `LARP_MOUSE_CAMERA_SENS` or the default
+/// (0.0015) applies.
+fn parse_aim_sensitivity(entries: &HashMap<String, String>) -> Option<f32> {
+    entries
+        .get("aim_sensitivity")
+        .or_else(|| entries.get("aimsensitivity"))
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && (0.00005..=0.05).contains(v))
+}
+
+/// The direct camera from `controls.ini` (`native_aim`, or VODKA's
+/// `NativeAim`): `Some(true)` on, `Some(false)` the stick camera, `None`
+/// unset (`LARP_MOUSE_CAMERA` decides).
+fn parse_native_aim(entries: &HashMap<String, String>) -> Option<bool> {
+    let v = entries.get("native_aim").or_else(|| entries.get("nativeaim"))?;
+    Some(switch_on("controls.ini (native_aim)", v))
+}
+
+/// `aim_sensitivity` (bits; 0: unset).
+static AIM_SENS_BITS: AtomicU32 = AtomicU32::new(0);
+/// `native_aim`: 0 unset, 1 off, 2 on.
+static NATIVE_AIM: AtomicU8 = AtomicU8::new(0);
+
+/// The direct camera's radians per count from `controls.ini`, if set.
+/// Read on every look, so a live edit (F10, or a reloaded file) applies at once.
+pub fn aim_sensitivity() -> Option<f32> {
+    let _ = load_config();
+    match AIM_SENS_BITS.load(Ordering::Relaxed) {
+        0 => None,
+        bits => Some(f32::from_bits(bits)),
+    }
+}
+
+/// Whether `controls.ini` turns the direct camera on or off (`None`: unset).
+/// Read once, when the camera hook is placed.
+pub fn native_aim() -> Option<bool> {
+    let _ = load_config();
+    match NATIVE_AIM.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
 fn sync_atomics(s: &LiveStore) {
     SENS_BITS.store(s.sens.to_bits(), Ordering::Relaxed);
+    AIM_SENS_BITS.store(parse_aim_sensitivity(&s.entries).map_or(0, f32::to_bits), Ordering::Relaxed);
+    NATIVE_AIM.store(
+        match parse_native_aim(&s.entries) {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
     INVERT_Y.store(s.invert_y, Ordering::Relaxed);
     WHEEL_INVERT.store(s.wheel_invert, Ordering::Relaxed);
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
@@ -1734,6 +1791,16 @@ fn store() -> &'static Mutex<LiveStore> {
             .get("flight_mouse")
             .map(|v| switch_on("controls.ini (flight_mouse)", v))
             .unwrap_or_else(|| larp_core::switch::on("LARP_FLIGHT_MOUSE"));
+        let raw_thread = custom
+            .get("mouse_raw_thread")
+            .map(|v| switch_on("controls.ini (mouse_raw_thread)", v))
+            .unwrap_or_else(|| larp_core::switch::on("LARP_MOUSE_RAW_THREAD"));
+        MOUSE_RAW_THREAD.store(raw_thread, Ordering::Relaxed);
+        let live_reload = custom
+            .get("live_reload")
+            .map(|v| switch_on("controls.ini (live_reload)", v))
+            .unwrap_or(false);
+        LIVE_RELOAD.store(live_reload, Ordering::Relaxed);
         let wheel_radial_panels = custom
             .get("wheel_radial_panels")
             .map(|v| switch_on("controls.ini (wheel_radial_panels)", v))
@@ -1860,6 +1927,94 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
     save_atomic(&path, &text, loaded || *saved).map_err(|e| e.to_string())?;
     *saved = true;
     Ok(path)
+}
+
+/// Takes a re-read `controls.ini` (`text`) into `s`: the bindings, the
+/// profile, and the options that already apply live from F10 (sensitivity,
+/// invert Y, wheel direction, vehicle auto-center, keyboard driving; the
+/// direct camera's `aim_sensitivity` follows through [`sync_atomics`]). An
+/// option the new text leaves out keeps its value; the rest of the file's
+/// options (`enabled`, the extras read at start) wait for the next start.
+/// The caller rebuilds the bindings and syncs.
+fn apply_reloaded(s: &mut LiveStore, text: String) {
+    let mut raw = text;
+    let mut entries = parse_ini_text(&raw);
+    s.profile = load_profile(&mut raw, &mut entries);
+    if let Some(v) = entries
+        .get("sensitivity")
+        .or_else(|| entries.get("mouse_sensitivity"))
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.01)
+    {
+        s.sens = v;
+    }
+    if let Some(v) = entries.get("invert_y") {
+        s.invert_y = switch_on("controls.ini (invert_y)", v);
+    }
+    if let Some(v) = entries.get("wheel_invert") {
+        s.wheel_invert = switch_on("controls.ini (wheel_invert)", v);
+    }
+    if let Some(mode) = entries.get("vehicle_auto_center").and_then(|v| AutoCenterMode::parse(v)) {
+        s.vehicle_auto_center = mode;
+    }
+    if let Some(v) = entries.get("keyboard_driving") {
+        s.keyboard_driving = switch_on("controls.ini (keyboard_driving)", v);
+    }
+    s.raw_text = raw;
+    s.entries = entries;
+    s.loaded_from_disk = true;
+}
+
+/// Whether `controls.ini` is read again when it changes on disk
+/// (`live_reload = 1`; off by default, read at start).
+static LIVE_RELOAD: AtomicBool = AtomicBool::new(false);
+/// How often the file's time and size are looked at while it is on.
+const RELOAD_CHECK_US: u64 = 1_000_000;
+
+/// What tells a changed file: its modification time and length.
+fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// Whether a stamp means the file should be read again: it differs from the
+/// one last seen. The first look only records it.
+fn stamp_changed<T: PartialEq>(last: &mut Option<T>, now: Option<T>) -> bool {
+    let Some(now) = now else { return false };
+    let changed = last.as_ref().is_some_and(|l| *l != now);
+    *last = Some(now);
+    changed
+}
+
+/// With `live_reload = 1`, about once a second: reads `controls.ini` again
+/// when it was saved since (by an editor, or by F10: re-reading what F10
+/// wrote changes nothing), so a binding edited in the file applies without
+/// a restart. Called from the input poll.
+fn reload_if_saved() {
+    if !LIVE_RELOAD.load(Ordering::Relaxed) {
+        return;
+    }
+    static CHECKED_AT: AtomicU64 = AtomicU64::new(0);
+    static STAMP: Mutex<Option<(std::time::SystemTime, u64)>> = Mutex::new(None);
+    let now = super::now();
+    let last = CHECKED_AT.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < RELOAD_CHECK_US {
+        return;
+    }
+    CHECKED_AT.store(now, Ordering::Relaxed);
+    let path = controls_path();
+    let changed = stamp_changed(&mut STAMP.lock().unwrap_or_else(|e| e.into_inner()), file_stamp(&path));
+    if !changed {
+        return;
+    }
+    let Some(text) = read_controls(&path) else { return };
+    {
+        let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+        apply_reloaded(&mut guard, text);
+        guard.bindings = Arc::new(build_bindings(&guard.entries));
+        sync_atomics(&guard);
+    }
+    tracing::info!(path = %path.display(), "controls.ini changed on disk: bindings and live options reloaded");
 }
 
 pub(crate) fn controls_path() -> PathBuf {
@@ -2981,6 +3136,12 @@ fn os_register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
         (mock.register_result, mock.register_hook.clone())
     }) {
         return hook.map_or(default_ok, |f| f(hwnd as usize));
+    }
+    // The raw-input thread holds the process's one mouse registration;
+    // taking it for this window would stop that thread's input. The window
+    // counts as registered: its capture works as before.
+    if raw_thread::active() {
+        return true;
     }
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
     let rid = RAWINPUTDEVICE {
@@ -4247,6 +4408,36 @@ const DEFAULT_DRAG_RANGE: f32 = 400.0;
 /// `stick_drag_range` / `LARP_STICK_DRAG_RANGE`: mouse counts from the center
 /// to a full stick (400 by default: about half an inch at 800 DPI).
 static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
+/// `mouse_raw_thread` / `LARP_MOUSE_RAW_THREAD` (off by default): read the
+/// mouse's raw input on a thread of its own ([`raw_thread`]) instead of in
+/// the title's window, whose messages the title takes once a frame.
+static MOUSE_RAW_THREAD: AtomicBool = AtomicBool::new(false);
+
+/// Whether `controls.ini` or the environment asks for the raw-input thread.
+pub fn raw_thread_wanted() -> bool {
+    let _ = load_config();
+    MOUSE_RAW_THREAD.load(Ordering::Relaxed)
+}
+
+/// Starts the raw-input thread (once; the direct camera calls it when its
+/// hook is in and [`raw_thread_wanted`]).
+pub fn start_raw_thread() {
+    #[cfg(windows)]
+    raw_thread::start();
+}
+
+/// Whether the raw-input thread holds the mouse's raw input now.
+pub fn raw_thread_active() -> bool {
+    #[cfg(windows)]
+    {
+        raw_thread::active()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// `flight_mouse` / `LARP_FLIGHT_MOUSE` (off by default): in the pilot's seat
 /// (with flight keys bound) the mouse flies (pitch / roll on the left stick)
 /// instead of turning the camera, like the classic PC "mouse control for flying".
@@ -4907,6 +5098,7 @@ fn is_armed_aiming(on_foot: bool, wheel_open: bool, unarmed: Option<bool>, left_
 
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
+    reload_if_saved();
     let cfg = load_config();
 
     // Snapshot the clear generation before reading `CAPTURED` / `wheel_open`:
@@ -5195,6 +5387,86 @@ pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ini(text: &str) -> HashMap<String, String> {
+        parse_ini_text(text)
+    }
+
+    /// `aim_sensitivity` (or VODKA's `AimSensitivity`) is radians per count,
+    /// taken only inside the direct camera's range.
+    #[test]
+    fn aim_sensitivity_reads_both_spellings_within_range() {
+        assert_eq!(parse_aim_sensitivity(&ini("")), None);
+        assert_eq!(parse_aim_sensitivity(&ini("aim_sensitivity = 0.002")), Some(0.002));
+        assert_eq!(parse_aim_sensitivity(&ini("AimSensitivity = 0.0015")), Some(0.0015));
+        assert_eq!(parse_aim_sensitivity(&ini("aim_sensitivity = 0.5")), None, "too fast");
+        assert_eq!(parse_aim_sensitivity(&ini("aim_sensitivity = 0.00001")), None, "too slow");
+        assert_eq!(parse_aim_sensitivity(&ini("aim_sensitivity = fast")), None);
+        assert_eq!(
+            parse_aim_sensitivity(&ini("AimSensitivity = 0.001\naim_sensitivity = 0.003")),
+            Some(0.003),
+            "our own name wins"
+        );
+    }
+
+    #[test]
+    fn native_aim_reads_both_spellings_and_unset_defers() {
+        assert_eq!(parse_native_aim(&ini("")), None);
+        assert_eq!(parse_native_aim(&ini("native_aim = 0")), Some(false));
+        assert_eq!(parse_native_aim(&ini("NativeAim = 1")), Some(true));
+        assert_eq!(parse_native_aim(&ini("native_aim = off")), Some(false));
+    }
+
+    /// The direct camera turns `counts * aim_sensitivity * sensitivity` radians
+    /// (times the title's zoom scale): one count is exactly that, nothing is
+    /// smoothed or accelerated, and a hundred counts are a hundred times one.
+    #[test]
+    fn camera_turn_is_linear_in_counts() {
+        let rad = |counts: f32, aim: f32, sens: f32, zoom: f32| -counts * aim * sens * zoom;
+        assert_eq!(rad(1.0, 0.0015, 1.0, 1.0), -0.0015);
+        assert!((rad(100.0, 0.0015, 1.0, 1.0) - 100.0 * rad(1.0, 0.0015, 1.0, 1.0)).abs() < 1e-6);
+        assert!((effective_look_sensitivity(1.0, 0.5, true) - 0.5).abs() < 1e-6, "aiming scales by ads_sensitivity");
+        assert!((effective_look_sensitivity(1.0, 0.5, false) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_file_stamp_reloads_only_when_it_changes() {
+        let mut last = None;
+        assert!(!stamp_changed(&mut last, Some((1u64, 10u64))), "the first look records");
+        assert!(!stamp_changed(&mut last, Some((1, 10))));
+        assert!(stamp_changed(&mut last, Some((2, 10))), "saved again");
+        assert!(stamp_changed(&mut last, Some((2, 11))), "same second, longer");
+        assert!(!stamp_changed(&mut last, None), "unreadable: wait");
+        assert_eq!(last, Some((2, 11)));
+    }
+
+    /// A reloaded file replaces the bindings and the live options it sets,
+    /// and keeps the ones it leaves out.
+    #[test]
+    fn a_reloaded_file_applies_its_bindings_and_keeps_unset_options() {
+        let mut s = LiveStore {
+            path: PathBuf::from("controls.ini"),
+            loaded_from_disk: false,
+            raw_text: String::new(),
+            entries: HashMap::new(),
+            bindings: Arc::new(build_bindings(&HashMap::new())),
+            sens: 1.5,
+            invert_y: true,
+            wheel_invert: false,
+            vehicle_auto_center: AutoCenterMode::On,
+            keyboard_driving: false,
+            enabled: true,
+            profile: Profile::Modern,
+        };
+        apply_reloaded(&mut s, "profile = custom\nmove_up = UP\nsensitivity = 2.5\nkeyboard_driving = 1\n".to_owned());
+        assert_eq!(s.sens, 2.5);
+        assert!(s.invert_y, "not in the file: kept");
+        assert!(s.keyboard_driving);
+        assert!(s.loaded_from_disk);
+        assert_eq!(s.entries.get("move_up").map(String::as_str), Some("UP"));
+        let b = build_bindings(&s.entries);
+        assert_eq!(b.move_up, vec![0x26]);
+    }
 
     #[test]
     #[cfg(windows)]
