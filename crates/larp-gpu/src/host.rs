@@ -22071,6 +22071,7 @@ impl Host {
         finish_present_step(
             self.present_frame(shown, over, frame),
             crate::dlssfg::discard_skipped_present,
+            || crate::hudless::discard_skipped_present(&shown.texture),
         )
     }
 
@@ -22741,11 +22742,17 @@ fn prepare_swap_chain_change_with<T>(
     discard_deferred_frame(released, take_frame)
 }
 
-fn finish_present_step<T>(presented: Option<T>, discard_skipped: impl FnOnce()) -> Option<T> {
-    if presented.is_none() {
-        discard_skipped();
-    }
-    presented
+fn finish_present_step<T>(
+    presented: Option<T>,
+    discard_inputs: impl FnOnce(),
+    discard_hudless: impl FnOnce(),
+) -> Option<T> {
+    // present_frame has released the presenter. Each cleanup releases its own locks before the next.
+    presented.or_else(|| {
+        discard_inputs();
+        discard_hudless();
+        None
+    })
 }
 
 fn discard_deferred_frame<T>(released: bool, take_frame: impl FnOnce(bool) -> Option<T>) -> bool {
@@ -22803,11 +22810,119 @@ mod presenter_change_tests {
     use std::sync::Mutex;
 
     use super::{
-        HWND, change_presenter, discard_deferred_frame, finish_present_step,
+        HWND, ResizeAction, SwapChainPolicy, change_presenter, discard_deferred_frame, finish_present_step,
         prepare_swap_chain_change_with, replace_presenter,
     };
     use crate::dlssfg::{discard_skipped_present_with, take_pending, take_streamline_frame};
+    use crate::hudless::{Copied, discard_submitted_for_target, submit_copy, take_presented_copy};
     use crate::slfg::{abi, tests::check_deferred_frame};
+
+    const A: usize = 1;
+    const B: usize = 2;
+
+    struct Colours {
+        pending: Vec<Copied<u32>>,
+        submitted: Vec<Copied<u32>>,
+    }
+
+    impl Colours {
+        fn frame_20() -> Self {
+            let mut pending = vec![
+                Copied { id: 20, target: A, texture: 720 },
+                Copied { id: 21, target: B, texture: 721 },
+                Copied { id: 22, target: A, texture: 722 },
+            ];
+            let mut submitted = Vec::new();
+            submit_copy(&mut pending, &mut submitted, 20);
+            submit_copy(&mut pending, &mut submitted, 21);
+            Self { pending, submitted }
+        }
+
+        fn skip_a(&mut self) {
+            drop(discard_submitted_for_target(&mut self.submitted, A));
+        }
+
+        fn present_b(&mut self) {
+            assert_eq!(self.pending.len(), 1);
+            assert_eq!(self.pending[0].id, 22);
+            assert_eq!(take_presented_copy(&mut self.submitted, B).0, Some(721));
+        }
+
+        fn check_failure(mut self) {
+            self.present_b();
+            assert_eq!(take_presented_copy(&mut self.submitted, A).0, None);
+            submit_copy(&mut self.pending, &mut self.submitted, 22);
+            assert_eq!(take_presented_copy(&mut self.submitted, A).0, Some(722));
+        }
+    }
+
+    fn alternating_targets_after_timeout(fresh: bool) {
+        let mut colours = Colours::frame_20();
+        let mut pending = vec![(21, [201, 202]), (22, [301, 302])];
+        let submitted = Mutex::new(Some([101, 102]));
+        let earlier = Mutex::new(Some(19));
+        let take = |enabled| take_streamline_frame(enabled, &submitted, &earlier, Some);
+        let presenting = Mutex::new(Some(false)); // Native presenter's anew flag.
+        let monitor = |width| SwapChainPolicy::new((1280, 720), Some((width, 720)), true);
+        let mut slot = Some(19);
+        let sent = 7;
+        let fence_ready = |completed| completed >= sent;
+
+        // Frame 20: a monitor move requires recreation, but the native fence is still at 6/7.
+        assert_eq!(monitor(1024).resize_action(true, false), ResizeAction::Recreate);
+        let result = finish_present_step(
+            replace_presenter(
+                &mut slot,
+                || prepare_swap_chain_change_with(|| fence_ready(6), || true, take),
+                |_| panic!("presenter still in use"),
+                |_| panic!("cannot replace the busy swap chain"),
+                |_| panic!("cannot close the busy window"),
+            ),
+            || discard_skipped_present_with(&presenting, |anew| *anew = true, take),
+            || colours.skip_a(),
+        );
+        assert_eq!(result, None);
+        assert_eq!(slot, Some(19));
+        assert_eq!(*submitted.lock().unwrap(), None);
+        assert_eq!(*earlier.lock().unwrap(), None);
+
+        // The fence completes and the move reverses. B starts new history, A continues it.
+        assert_eq!(monitor(1920).resize_action(true, false), ResizeAction::Keep);
+        for (frame, inputs) in [(21, [201, 202]), (22, [301, 302])] {
+            *submitted.lock().unwrap() = take_pending(&mut pending, frame);
+            let result = finish_present_step(
+                take(fence_ready(7)),
+                || panic!("successful present must keep its inputs"),
+                || panic!("successful present must keep its colour"),
+            );
+            assert_eq!(result, Some(inputs));
+            let mut native = presenting.lock().unwrap();
+            let anew = std::mem::take(native.as_mut().expect("live presenter"));
+            drop(native);
+            let previous = earlier.lock().unwrap().replace(frame);
+            assert_eq!(anew, frame == 21);
+            let reset = anew || previous.is_none();
+            assert_eq!(reset, frame == 21);
+            if frame == 21 {
+                colours.present_b();
+            } else {
+                if fresh {
+                    submit_copy(&mut colours.pending, &mut colours.submitted, 22);
+                }
+                assert_eq!(take_presented_copy(&mut colours.submitted, A).0, fresh.then_some(722));
+            }
+        }
+    }
+
+    #[test]
+    fn alternating_targets_after_timeout_take_fresh_colour() {
+        alternating_targets_after_timeout(true);
+    }
+
+    #[test]
+    fn alternating_targets_after_timeout_leave_missing_colour_null() {
+        alternating_targets_after_timeout(false);
+    }
 
     #[test]
     fn deferred_frame_inputs_do_not_follow_a_resize() {
@@ -22976,6 +23091,7 @@ mod presenter_change_tests {
                 |w| *w = 1600,
             ),
             || {},
+            || {},
         );
         assert_eq!(changed, None);
         assert_eq!(width, 1280);
@@ -23023,6 +23139,7 @@ mod presenter_change_tests {
         };
 
         let mut attempts = 0;
+        let mut colours = Colours::frame_20();
 
         // Frame 20: Streamline OFF succeeds, old presenter retires, then both creation attempts
         // fail at host list allocation -> skipped present must discard 101/102 and reset history.
@@ -23051,8 +23168,10 @@ mod presenter_change_tests {
                 |_| {},
             ),
             || discard_skipped_present_with(&presenting, |_| {}, take),
+            || colours.skip_a(),
         );
         assert_eq!(attempts, 2);
+        colours.check_failure();
         assert_eq!(recreated, None);
         assert!(!sl_on);
         assert_eq!(slot, None);
@@ -23109,6 +23228,7 @@ mod presenter_change_tests {
 
         // Frame 20: prepare succeeds, ResizeBuffers returns Err -> must discard 101/102 and reset
         // camera history while preserving pending recordings and the live presenter.
+        let mut colours = Colours::frame_20();
         let resized: Option<()> = finish_present_step(
             (|| {
                 let res = change_presenter(
@@ -23146,8 +23266,10 @@ mod presenter_change_tests {
                     take,
                 )
             },
+            || colours.skip_a(),
         );
         assert_eq!(resized, None);
+        colours.check_failure();
         assert_eq!(width, 1280);
         assert_eq!(*presenting.lock().unwrap(), Some(NativePresenting { anew: true, earlier: None }));
         assert_eq!(*submitted.lock().unwrap(), None, "skipped 101/102 must be discarded");
